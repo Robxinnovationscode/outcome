@@ -1,5 +1,6 @@
 import dotenv from 'dotenv';
 import fs from 'fs';
+import { callGeminiGenerateContent, hasGeminiApiKey } from './geminiClient.js';
 
 dotenv.config();
 
@@ -100,15 +101,18 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
   const mimeType = detectAudioMimeType(buffer, file);
   console.log(`🎙️ [STT] Processing audio buffer size=${buffer.length} bytes, detected MIME=${mimeType}`);
 
-  // 1. Google Gemini Flash Native Audio Speech-to-Text
-  const geminiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
-  if (geminiKey) {
+  // 1. Google Gemini Flash Native Audio Speech-to-Text (with multi-key fallback)
+  let lastProviderError = null;
+  if (hasGeminiApiKey()) {
     const audioB64 = buffer.toString('base64');
     const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'];
 
-    for (const modelName of modelsToTry) {
-      try {
-        const requestBody = {
+    try {
+      const result = await callGeminiGenerateContent({
+        models: modelsToTry,
+        timeoutMs: 20000,
+        context: 'Gemini STT',
+        body: {
           contents: [{
             parts: [
               {
@@ -126,46 +130,32 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
             temperature: 0.0,
             maxOutputTokens: 350
           }
-        };
-
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify(requestBody)
-          }
-        );
-
-        if (response.ok) {
-          const data = await response.json();
-          let transcript = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-          console.log(`🎙️ [STT ${modelName} Raw Output]: "${transcript}"`);
-
-          if (
-            transcript.toUpperCase() === 'SILENT' ||
-            transcript.toLowerCase().includes('silent') ||
-            transcript === '""' ||
-            transcript === "''" ||
-            transcript === '.'
-          ) {
-            transcript = '';
-          }
-
-          if (transcript) {
-            return {
-              transcript,
-              confidence: 0.95,
-              stt_provider: `gemini_${modelName}`
-            };
-          }
-        } else {
-          const errData = await response.text();
-          console.warn(`⚠️ Gemini STT (${modelName}) status ${response.status}:`, errData);
         }
-      } catch (err) {
-        console.warn(`⚠️ Gemini STT (${modelName}) exception:`, err.message);
+      });
+
+      let transcript = result.text.trim();
+      console.log(`🎙️ [STT ${result.model} key #${result.keyIndex} Raw Output]: "${transcript}"`);
+
+      if (
+        transcript.toUpperCase() === 'SILENT' ||
+        transcript.toLowerCase().includes('silent') ||
+        transcript === '""' ||
+        transcript === "''" ||
+        transcript === '.'
+      ) {
+        transcript = '';
       }
+
+      if (transcript) {
+        return {
+          transcript,
+          confidence: 0.95,
+          stt_provider: `gemini_${result.model}`
+        };
+      }
+    } catch (err) {
+      lastProviderError = err;
+      console.error('❌ Gemini STT fallback exhausted:', err.message);
     }
   }
 
@@ -232,11 +222,12 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
     }
   }
 
-  // 4. No Speech detected
+  // 4. No Speech detected or all providers failed
   return {
     transcript: null,
     confidence: 0,
     stt_provider: 'gemini_fallback',
-    error: "I couldn't detect clear speech in that recording. Please speak and try again!"
+    error: "I couldn't detect clear speech in that recording. Please speak and try again!",
+    ...(lastProviderError ? { error_details: lastProviderError.message } : {})
   };
 }

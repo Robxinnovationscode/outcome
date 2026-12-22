@@ -6,6 +6,7 @@ import { createParticipantToken, getLiveKitUrl } from '../services/livekitTokenS
 import { CATEGORY_TAXONOMY, CATEGORY_SUBITEMS, DEFAULT_CONFIDENCE_THRESHOLD } from '../config/constants.js';
 import { ingestTextForRag, queryRag, summarizeFullHistory, callLLM } from '../services/ragService.js';
 import { detectLanguage, generateLocalizedSpokenResponse, generateLocalizedFollowUp } from '../services/languageService.js';
+import { getGeminiApiKeys, hasGeminiApiKey } from '../services/geminiClient.js';
 
 /**
  * Controller: Server-Sent Events — live ledger refresh stream
@@ -712,7 +713,8 @@ export function getHealth(req, res) {
     livekit_enabled: true,
     rag_enabled: true,
     nlu_enabled: true,
-    llm_enabled: Boolean(process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY),
+    llm_enabled: Boolean(process.env.OPENAI_API_KEY || hasGeminiApiKey()),
+    gemini_keys_configured: getGeminiApiKeys().length,
     stt_provider: process.env.OPENAI_API_KEY ? 'OpenAI Whisper' : (process.env.GROQ_API_KEY ? 'Groq Whisper' : 'Gemini Flash STT')
   });
 }

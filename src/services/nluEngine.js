@@ -1,4 +1,5 @@
 import { CATEGORY_TAXONOMY, CATEGORY_SYNONYMS, NUMBER_WORDS, DEFAULT_CONFIDENCE_THRESHOLD } from '../config/constants.js';
+import { callGeminiGenerateContent, hasGeminiApiKey } from './geminiClient.js';
 
 /**
  * Parse transcript text into structured transaction object conforming to Section 3.2 schema.
@@ -29,7 +30,7 @@ export async function parseUtterance(transcript, options = {}) {
   }
 
   // 1. Check if LLM provider (OpenAI / Gemini) is available for deep multi-lingual NLU
-  if (process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY) {
+  if (process.env.OPENAI_API_KEY || hasGeminiApiKey()) {
     try {
       const llmResult = await parseUtteranceWithLLM(text, taxonomy, context);
       if (llmResult && llmResult.transaction_type) {
@@ -299,41 +300,31 @@ Today's Date: ${getTodayFormatted()}
 Context from previous turn: ${JSON.stringify(context)}
 User Utterance: "${text}"`;
 
-  // 1. Google Gemini Flash (Native Multi-Lingual & JSON Mode)
-  const geminiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
-  if (geminiKey) {
+  // 1. Google Gemini Flash (Native Multi-Lingual & JSON Mode with multi-key fallback)
+  if (hasGeminiApiKey()) {
     const modelsToTry = ['gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-3.6-flash', 'gemini-flash-latest'];
-    for (const modelName of modelsToTry) {
-      try {
-        const response = await fetch(
-          `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${geminiKey}`,
-          {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              contents: [{ parts: [{ text: prompt }] }],
-              generationConfig: {
-                responseMimeType: 'application/json',
-                temperature: 0.1,
-                maxOutputTokens: 300
-              }
-            })
-          }
-        );
-
-        if (response.ok) {
-          const data = await response.json();
-          const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
-          if (rawText) {
-            const parsed = extractJsonFromText(rawText);
-            if (parsed && typeof parsed === 'object') {
-              return parsed;
-            }
+    try {
+      const result = await callGeminiGenerateContent({
+        models: modelsToTry,
+        timeoutMs: 12000,
+        context: 'Gemini NLU',
+        body: {
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            responseMimeType: 'application/json',
+            temperature: 0.1,
+            maxOutputTokens: 300
           }
         }
-      } catch (gErr) {
-        console.warn(`⚠️ Gemini NLU parse (${modelName}) failed:`, gErr.message);
+      });
+
+      const parsed = extractJsonFromText(result.text);
+      if (parsed && typeof parsed === 'object') {
+        return parsed;
       }
+      throw new Error(`Gemini NLU returned unparseable JSON from ${result.model} (key #${result.keyIndex})`);
+    } catch (gErr) {
+      console.error('❌ Gemini NLU fallback exhausted:', gErr.message);
     }
   }
 

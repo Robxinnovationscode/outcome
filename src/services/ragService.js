@@ -1,6 +1,7 @@
 import dotenv from 'dotenv';
 import { getEmbedding } from './embeddingService.js';
 import { ingestEmbedding, queryTopK, fetchAllForUser, removeEmbeddingBySourceId } from './vectorStoreService.js';
+import { callGeminiGenerateContent, hasGeminiApiKey } from './geminiClient.js';
 
 dotenv.config();
 
@@ -13,31 +14,23 @@ export async function ingestTextForRag({ userId = 'default_user', sourceId = nul
 
 // Expose callLLM for agent usage with Gemini and OpenAI support
 export async function callLLM(prompt, maxTokens = 512) {
-  // 1. Google Gemini Flash
-  const geminiKey = process.env.GEMINI_API_KEY ? process.env.GEMINI_API_KEY.trim() : '';
-  if (geminiKey) {
+  // 1. Google Gemini Flash (with multi-key and model fallback)
+  if (hasGeminiApiKey()) {
     try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${geminiKey}`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: prompt }] }],
-            generationConfig: {
-              maxOutputTokens: maxTokens,
-              temperature: 0.2
-            }
-          })
+      const result = await callGeminiGenerateContent({
+        timeoutMs: 20000,
+        context: 'Gemini RAG LLM',
+        body: {
+          contents: [{ parts: [{ text: prompt }] }],
+          generationConfig: {
+            maxOutputTokens: maxTokens,
+            temperature: 0.2
+          }
         }
-      );
-      if (res.ok) {
-        const d = await res.json();
-        const text = d.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) return text.trim();
-      }
+      });
+      if (result.text) return result.text.trim();
     } catch (e) {
-      console.warn('⚠️ Gemini LLM call failed:', e.message);
+      console.error('❌ Gemini LLM fallback exhausted:', e.message);
     }
   }
 
