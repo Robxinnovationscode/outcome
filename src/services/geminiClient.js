@@ -9,6 +9,16 @@ export const DEFAULT_GEMINI_MODELS = [
   'gemini-flash-latest'
 ];
 
+// In-memory round-robin pointer and per-key cooldown state for concurrency & fast failover
+let roundRobinCursor = 0;
+const keyCooldowns = new Map(); // apiKey -> { until: number, reason: string, status: number | null }
+
+const COOLDOWN_MS = {
+  rateLimit: 60 * 1000,      // 429: cool down 60s (or Retry-After header)
+  invalidKey: 5 * 60 * 1000, // 401/403: cool down 5m
+  transient: 15 * 1000       // 5xx / timeout / network: cool down 15s
+};
+
 /**
  * Custom exception pitched when all configured Gemini API keys / models fail.
  */
@@ -84,6 +94,89 @@ export function hasGeminiApiKey() {
   return getGeminiApiKeys().length > 0;
 }
 
+/**
+ * Reset in-memory key cooldowns and round-robin cursor (useful for tests or manual recovery).
+ */
+export function resetGeminiKeyHealth() {
+  roundRobinCursor = 0;
+  keyCooldowns.clear();
+}
+
+/**
+ * Return safe, secret-free pool health metrics for /health and /diag.
+ */
+export function getGeminiKeyPoolStatus() {
+  const keys = getGeminiApiKeys();
+  const now = Date.now();
+  let healthy = 0;
+  const details = keys.map((key, idx) => {
+    const entry = keyCooldowns.get(key);
+    const coolingDown = Boolean(entry && entry.until > now);
+    if (!coolingDown) healthy += 1;
+    return {
+      keyIndex: idx + 1,
+      keyHint: maskKey(key),
+      healthy: !coolingDown,
+      cooldownRemainingMs: coolingDown ? entry.until - now : 0,
+      lastStatus: coolingDown ? entry.status : null
+    };
+  });
+  return {
+    total: keys.length,
+    healthy,
+    coolingDown: keys.length - healthy,
+    keys: details
+  };
+}
+
+function getOrderedKeyEntries(keys) {
+  if (keys.length <= 1) {
+    return keys.map((apiKey, idx) => ({ apiKey, keyIndex: idx + 1 }));
+  }
+
+  const now = Date.now();
+  const start = roundRobinCursor % keys.length;
+  roundRobinCursor = (roundRobinCursor + 1) % keys.length;
+
+  const healthy = [];
+  const cooling = [];
+
+  for (let offset = 0; offset < keys.length; offset++) {
+    const idx = (start + offset) % keys.length;
+    const apiKey = keys[idx];
+    const entry = keyCooldowns.get(apiKey);
+    if (entry && entry.until > now) {
+      cooling.push({ apiKey, keyIndex: idx + 1, until: entry.until });
+    } else {
+      if (entry) keyCooldowns.delete(apiKey);
+      healthy.push({ apiKey, keyIndex: idx + 1 });
+    }
+  }
+
+  // Try healthy keys first in round-robin order; if all are cooling down, try soonest-expiring first
+  cooling.sort((a, b) => a.until - b.until);
+  return [...healthy, ...cooling];
+}
+
+function markKeyCooldown(apiKey, durationMs, status, reason) {
+  if (!apiKey || !durationMs || durationMs <= 0) return;
+  keyCooldowns.set(apiKey, {
+    until: Date.now() + durationMs,
+    status,
+    reason
+  });
+}
+
+function parseRetryAfterMs(response) {
+  const header = response?.headers?.get?.('retry-after');
+  if (!header) return COOLDOWN_MS.rateLimit;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(120 * 1000, Math.max(1000, seconds * 1000));
+  }
+  return COOLDOWN_MS.rateLimit;
+}
+
 function extractErrorMessage(rawText) {
   if (!rawText) return 'Empty error response';
   try {
@@ -112,13 +205,16 @@ function isInvalidKeyError(status, message) {
 }
 
 /**
- * Call Gemini generateContent with sequential API key fallback and model fallback.
+ * Call Gemini generateContent with round-robin key balancing, cooldown circuit breaker,
+ * sequential API key fallback, and model fallback.
  *
  * Strategy:
- * - Tries each model in priority order across all configured keys (key #1 -> key #2 -> ...).
- * - On 401/403 or invalid key errors, marks that key dead for the rest of this call and jumps to the next key.
+ * - Distributes concurrent traffic across healthy keys via round-robin; skips keys in cooldown.
+ * - On 401/403 or invalid key errors, cools down that key (5m), skips it for this call, tries next key.
  * - On 404 (model not found), skips remaining keys for that model and jumps to the next model.
- * - On 429 (quota/rate limit), 5xx, timeout, network error, or empty response, jumps to the next key.
+ * - On 429 (quota/rate limit), cools down that key (Retry-After or 60s) and jumps to next key.
+ * - On 5xx, timeout, or network error, cools down that key (15s) and jumps to next key.
+ * - On empty response text or invalid JSON, tries next key without poisoning key health.
  * - Throws GeminiFallbackError detailing every attempted key/model if all fail.
  */
 export async function callGeminiGenerateContent({
@@ -135,17 +231,17 @@ export async function callGeminiGenerateContent({
     );
   }
 
+  const orderedKeys = getOrderedKeyEntries(keys);
   const modelList = Array.isArray(models) && models.length > 0 ? models : DEFAULT_GEMINI_MODELS;
   const attempts = [];
   const invalidKeyIndexes = new Set();
   let lastStatus = null;
 
   for (const modelName of modelList) {
-    for (let i = 0; i < keys.length; i++) {
-      if (invalidKeyIndexes.has(i)) continue;
+    for (const { apiKey, keyIndex } of orderedKeys) {
+      if (invalidKeyIndexes.has(keyIndex)) continue;
 
-      const apiKey = keys[i];
-      const keyLabel = `key #${i + 1} (${maskKey(apiKey)})`;
+      const keyLabel = `key #${keyIndex} (${maskKey(apiKey)})`;
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -168,18 +264,20 @@ export async function callGeminiGenerateContent({
             data = await response.json();
           } catch (parseErr) {
             const reason = `Invalid JSON response: ${parseErr.message}`;
-            attempts.push({ keyIndex: i + 1, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
+            attempts.push({ keyIndex, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
             console.warn(`⚠️ [${context}] ${keyLabel} on ${modelName} returned invalid JSON; trying next key.`);
             continue;
           }
 
           const text = extractCandidateText(data);
           if (text) {
+            keyCooldowns.delete(apiKey);
+            roundRobinCursor = keyIndex % keys.length;
             return {
               text,
               data,
               model: modelName,
-              keyIndex: i + 1,
+              keyIndex,
               keyHint: maskKey(apiKey),
               attempts
             };
@@ -187,7 +285,7 @@ export async function callGeminiGenerateContent({
 
           const finishReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || 'empty_candidate';
           const reason = `Empty response text (${finishReason})`;
-          attempts.push({ keyIndex: i + 1, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
+          attempts.push({ keyIndex, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
           console.warn(`⚠️ [${context}] ${keyLabel} on ${modelName} returned empty text (${finishReason}); trying next key.`);
           continue;
         }
@@ -195,7 +293,7 @@ export async function callGeminiGenerateContent({
         const errText = await response.text();
         const reason = extractErrorMessage(errText);
         lastStatus = response.status;
-        attempts.push({ keyIndex: i + 1, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
+        attempts.push({ keyIndex, keyHint: maskKey(apiKey), model: modelName, status: response.status, reason });
 
         if (response.status === 404) {
           console.warn(`⚠️ [${context}] Model ${modelName} not found (404): ${reason}. Skipping to next model.`);
@@ -203,9 +301,21 @@ export async function callGeminiGenerateContent({
         }
 
         if (isInvalidKeyError(response.status, reason)) {
-          invalidKeyIndexes.add(i);
+          invalidKeyIndexes.add(keyIndex);
+          markKeyCooldown(apiKey, COOLDOWN_MS.invalidKey, response.status, reason);
           console.warn(`⚠️ [${context}] ${keyLabel} rejected (${response.status}): ${reason}. Skipping this key and trying next.`);
           continue;
+        }
+
+        if (response.status === 429) {
+          const waitMs = parseRetryAfterMs(response);
+          markKeyCooldown(apiKey, waitMs, 429, reason);
+          console.warn(`⚠️ [${context}] ${keyLabel} rate-limited (429, cooldown ${Math.round(waitMs / 1000)}s): ${reason}. Seeking next key.`);
+          continue;
+        }
+
+        if (response.status >= 500) {
+          markKeyCooldown(apiKey, COOLDOWN_MS.transient, response.status, reason);
         }
 
         console.warn(`⚠️ [${context}] ${keyLabel} on ${modelName} failed (${response.status}): ${reason}. Seeking next key.`);
@@ -213,8 +323,9 @@ export async function callGeminiGenerateContent({
         clearTimeout(timeoutId);
         const isTimeout = err?.name === 'AbortError';
         const reason = isTimeout ? `Request timed out after ${timeoutMs}ms` : (err?.message || 'Network error');
-        attempts.push({ keyIndex: i + 1, keyHint: maskKey(apiKey), model: modelName, status: isTimeout ? 408 : null, reason });
+        attempts.push({ keyIndex, keyHint: maskKey(apiKey), model: modelName, status: isTimeout ? 408 : null, reason });
         if (isTimeout) lastStatus = 408;
+        markKeyCooldown(apiKey, COOLDOWN_MS.transient, isTimeout ? 408 : null, reason);
         console.warn(`⚠️ [${context}] ${keyLabel} on ${modelName} exception: ${reason}. Seeking next key.`);
       }
     }

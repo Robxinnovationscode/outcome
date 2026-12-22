@@ -29,7 +29,13 @@ export async function parseUtterance(transcript, options = {}) {
     };
   }
 
-  // 1. Check if LLM provider (OpenAI / Gemini) is available for deep multi-lingual NLU
+  // 1. Run ultra-fast Rule-Based NLU first for clear, unambiguous utterances (<1ms, saves LLM quota)
+  const ruleResult = parseUtteranceRuleBased(text, taxonomy, context);
+  if (canUseRuleFastPath(text, ruleResult)) {
+    return ruleResult;
+  }
+
+  // 2. Fall back to LLM provider (Gemini / OpenAI) for ambiguous, complex, or multi-lingual utterances
   if (process.env.OPENAI_API_KEY || hasGeminiApiKey()) {
     try {
       const llmResult = await parseUtteranceWithLLM(text, taxonomy, context);
@@ -41,8 +47,34 @@ export async function parseUtterance(transcript, options = {}) {
     }
   }
 
-  // 2. Multi-Lingual Rule-Based NLU Engine (English, Tamil, Tanglish, Hindi, Hinglish)
-  return parseUtteranceRuleBased(text, taxonomy, context);
+  // 3. Multi-Lingual Rule-Based NLU fallback
+  return ruleResult;
+}
+
+/**
+ * Only bypass LLM when rule-based parsing found a complete, high-confidence, unambiguous record.
+ */
+function canUseRuleFastPath(text, ruleResult) {
+  if (!ruleResult) return false;
+  if (ruleResult.missing_fields && ruleResult.missing_fields.length > 0) return false;
+  if (!ruleResult.amount || ruleResult.amount <= 0) return false;
+  if (!ruleResult.category || ruleResult.category === 'Other') return false;
+  if ((ruleResult.confidence || 0) < 0.9) return false;
+
+  const lower = text.toLowerCase();
+  const wordCount = lower.split(/\s+/).filter(Boolean).length;
+  if (wordCount > 12) return false;
+
+  // If multiple distinct categories match within the same transaction type, let the LLM disambiguate
+  const catMap = CATEGORY_SYNONYMS[ruleResult.transaction_type] || {};
+  let matchedCategories = 0;
+  for (const synonyms of Object.values(catMap)) {
+    if (synonyms.some((syn) => lower.includes(syn))) {
+      matchedCategories += 1;
+      if (matchedCategories > 1) return false;
+    }
+  }
+  return true;
 }
 
 /**

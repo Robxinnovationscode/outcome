@@ -1,11 +1,11 @@
 import { AccessToken } from 'livekit-server-sdk';
 
-const LIVEKIT_URL = process.env.LIVEKIT_URL || 'ws://localhost:7880';
-const LIVEKIT_API_KEY = process.env.LIVEKIT_API_KEY;
-const LIVEKIT_API_SECRET = process.env.LIVEKIT_API_SECRET;
-
-if (!LIVEKIT_API_KEY || !LIVEKIT_API_SECRET) {
-  console.warn('LiveKit token service is running without LIVEKIT_API_KEY or LIVEKIT_API_SECRET.');
+function getLiveKitConfig() {
+  return {
+    url: process.env.LIVEKIT_URL || 'ws://localhost:7880',
+    apiKey: process.env.LIVEKIT_API_KEY,
+    apiSecret: process.env.LIVEKIT_API_SECRET
+  };
 }
 
 export function createParticipantToken({ identity, roomName, metadata = {} }) {
@@ -17,7 +17,12 @@ export function createParticipantToken({ identity, roomName, metadata = {} }) {
     throw new Error('LiveKit roomName is required');
   }
 
-  const token = new AccessToken(LIVEKIT_API_KEY, LIVEKIT_API_SECRET, {
+  const { apiKey, apiSecret } = getLiveKitConfig();
+  if (!apiKey || !apiSecret) {
+    throw new Error('LiveKit is not configured: LIVEKIT_API_KEY and LIVEKIT_API_SECRET are required.');
+  }
+
+  const token = new AccessToken(apiKey, apiSecret, {
     identity: String(identity),
     ttl: '1h',
     metadata: JSON.stringify(metadata)
@@ -35,5 +40,5 @@ export function createParticipantToken({ identity, roomName, metadata = {} }) {
 }
 
 export function getLiveKitUrl() {
-  return LIVEKIT_URL;
+  return getLiveKitConfig().url;
 }

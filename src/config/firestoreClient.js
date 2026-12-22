@@ -47,6 +47,53 @@ async function firestoreError(res, operation) {
   return new Error(`Firestore ${operation} failed (${res.status}): ${details || res.statusText}`);
 }
 
+const FIRESTORE_TIMEOUT_MS = 10000;
+const FIRESTORE_OP_MAP = {
+  '==': 'EQUAL',
+  '!=': 'NOT_EQUAL',
+  '<': 'LESS_THAN',
+  '<=': 'LESS_THAN_OR_EQUAL',
+  '>': 'GREATER_THAN',
+  '>=': 'GREATER_THAN_OR_EQUAL',
+  'in': 'IN',
+  'not-in': 'NOT_IN',
+  'array-contains': 'ARRAY_CONTAINS',
+  'array-contains-any': 'ARRAY_CONTAINS_ANY'
+};
+
+function toFirestoreOp(op) {
+  return FIRESTORE_OP_MAP[op] || 'EQUAL';
+}
+
+async function fetchWithTimeout(url, options = {}, { timeoutMs = FIRESTORE_TIMEOUT_MS, retryOnTransient = false } = {}) {
+  const maxAttempts = retryOnTransient ? 2 : 1;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { ...options, signal: controller.signal });
+      clearTimeout(timer);
+      if (retryOnTransient && attempt < maxAttempts && [502, 503, 504].includes(res.status)) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+      return res;
+    } catch (err) {
+      clearTimeout(timer);
+      lastErr = err?.name === 'AbortError'
+        ? new Error(`Firestore request timed out after ${timeoutMs}ms`)
+        : err;
+      if (retryOnTransient && attempt < maxAttempts) {
+        await new Promise((r) => setTimeout(r, 150));
+        continue;
+      }
+    }
+  }
+  throw lastErr;
+}
+
 export class RestDocRef {
   constructor(path, id, config) {
     this.path = path;
@@ -56,7 +103,7 @@ export class RestDocRef {
 
   async get() {
     const url = `https://firestore.googleapis.com/v1/projects/${this.config.projectId}/databases/(default)/documents/${this.path}/${this.id}?key=${this.config.apiKey}`;
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url, {}, { retryOnTransient: true });
     if (res.status === 404) {
       return { exists: false, id: this.id, data: () => null };
     }
@@ -78,7 +125,7 @@ export class RestDocRef {
       fields[k] = toFirestoreValue(v);
     }
     const url = `https://firestore.googleapis.com/v1/projects/${this.config.projectId}/databases/(default)/documents/${this.path}/${this.id}?${params.toString()}`;
-    const res = await fetch(url, {
+    const res = await fetchWithTimeout(url, {
       method: 'PATCH',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields })
@@ -89,7 +136,7 @@ export class RestDocRef {
 
   async delete() {
     const url = `https://firestore.googleapis.com/v1/projects/${this.config.projectId}/databases/(default)/documents/${this.path}/${this.id}?key=${this.config.apiKey}`;
-    const res = await fetch(url, { method: 'DELETE' });
+    const res = await fetchWithTimeout(url, { method: 'DELETE' });
     if (!res.ok && res.status !== 404) throw await firestoreError(res, 'delete');
     return res.json();
   }
@@ -150,7 +197,7 @@ export class RestQuery {
         params.set('orderBy', this.orderBys.map(o => `${o.field} ${o.direction.toLowerCase()}`).join(', '));
       }
 
-      const res = await fetch(`${parentUrl}?${params.toString()}`);
+      const res = await fetchWithTimeout(`${parentUrl}?${params.toString()}`, {}, { retryOnTransient: true });
       if (!res.ok) throw await firestoreError(res, 'list');
       const json = await res.json();
       const docs = (json.documents || []).map(doc => {
@@ -187,7 +234,7 @@ export class RestQuery {
       structuredQuery.where = {
         fieldFilter: {
           field: { fieldPath: f.field },
-          op: f.op === '==' ? 'EQUAL' : (f.op === '>=' ? 'GREATER_THAN_OR_EQUAL' : 'EQUAL'),
+          op: toFirestoreOp(f.op),
           value: toFirestoreValue(f.val)
         }
       };
@@ -198,7 +245,7 @@ export class RestQuery {
           filters: this.filters.map(f => ({
             fieldFilter: {
               field: { fieldPath: f.field },
-              op: f.op === '==' ? 'EQUAL' : (f.op === '>=' ? 'GREATER_THAN_OR_EQUAL' : 'EQUAL'),
+              op: toFirestoreOp(f.op),
               value: toFirestoreValue(f.val)
             }
           }))
@@ -218,11 +265,11 @@ export class RestQuery {
     }
 
     const runUrl = `https://firestore.googleapis.com/v1/${parentDoc}:runQuery?key=${this.config.apiKey}`;
-    const res = await fetch(runUrl, {
+    const res = await fetchWithTimeout(runUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ structuredQuery })
-    });
+    }, { retryOnTransient: true });
     if (!res.ok) throw await firestoreError(res, 'query');
 
     const results = await res.json();
@@ -278,7 +325,7 @@ export class RestCollectionRef extends RestQuery {
       }
     }
 
-    const res = await fetch(parentUrl, {
+    const res = await fetchWithTimeout(parentUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ fields })

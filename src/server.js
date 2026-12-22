@@ -1,12 +1,10 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import voiceRoutes from './routes/voiceRoutes.js';
 import { initializeFirebase } from './config/firebase.js';
-
-dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -22,9 +20,29 @@ try {
 }
 
 // Global Middlewares
+app.disable('x-powered-by');
+app.use((req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  next();
+});
 app.use(cors({ origin: '*', methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'] }));
-app.use(express.json({ limit: '25mb' }));
-app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+// Larger body limit only for base64 audio upload endpoints; tighter limit elsewhere
+const audioJsonParser = express.json({ limit: '25mb' });
+const defaultJsonParser = express.json({ limit: '2mb' });
+const AUDIO_JSON_PATHS = new Set([
+  '/api/voice/process-audio',
+  '/api/voice/agent/process-audio',
+  '/api/process-audio',
+  '/api/agent/process-audio'
+]);
+app.use((req, res, next) => {
+  const parser = AUDIO_JSON_PATHS.has(req.path) ? audioJsonParser : defaultJsonParser;
+  return parser(req, res, next);
+});
+app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
 // Serve Public Static Files safely
 try {
@@ -71,7 +89,7 @@ app.use((err, req, res, next) => {
 
 // Only start standalone HTTP server if NOT running on Vercel
 if (!process.env.VERCEL) {
-  app.listen(PORT, () => {
+  const server = app.listen(PORT, () => {
     console.log(`
 ========================================================================
 🚀 Voice-Enabled Transaction Agent API Server is RUNNING!
@@ -80,6 +98,21 @@ if (!process.env.VERCEL) {
 📄 Health Check Endpoint: http://localhost:${PORT}/api/voice/health
 ========================================================================
     `);
+  });
+
+  const gracefulShutdown = (signal) => {
+    console.log(`\n🛑 Received ${signal}. Closing HTTP server gracefully...`);
+    server.close(() => {
+      console.log('✅ HTTP server closed cleanly.');
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(1), 10000).unref();
+  };
+
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.on('unhandledRejection', (reason) => {
+    console.error('❌ Unhandled Promise Rejection:', reason);
   });
 }
 

@@ -368,7 +368,7 @@ document.addEventListener('DOMContentLoaded', () => {
   function connectLedgerEventStream() {
     if (sseSource) return; // already connected
     try {
-      sseSource = new EventSource('/api/voice/ledger-events');
+      sseSource = new EventSource(`/api/voice/ledger-events?userId=${encodeURIComponent(currentUserId)}`);
       sseSource.onmessage = (ev) => {
         try {
           const payload = JSON.parse(ev.data);

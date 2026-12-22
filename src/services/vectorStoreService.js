@@ -1,25 +1,49 @@
 import { getFirestore, isFirebaseConfigured } from '../config/firebase.js';
 
 const COLLECTION = 'voice_embeddings';
+const MAX_IN_MEMORY_EMBEDDINGS = 2000;
 
-// In-memory embedding cache for fallback / sandbox
+// Bounded in-memory embedding cache for fallback / sandbox
 const inMemoryEmbeddings = [];
+
+function createUniqueEmbeddingId() {
+  return `mem_emb_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function addToMemoryCache(record) {
+  inMemoryEmbeddings.unshift(record);
+  if (inMemoryEmbeddings.length > MAX_IN_MEMORY_EMBEDDINGS) {
+    inMemoryEmbeddings.length = MAX_IN_MEMORY_EMBEDDINGS;
+  }
+}
+
+function deduplicateCandidates(items) {
+  const seen = new Set();
+  const unique = [];
+  for (const item of items) {
+    const dedupKey = item.sourceId ? `src:${item.sourceId}` : `id:${item.id}`;
+    if (seen.has(dedupKey)) continue;
+    seen.add(dedupKey);
+    unique.push(item);
+  }
+  return unique;
+}
 
 export async function ingestEmbedding({ userId = 'default_user', sourceId = null, text = '', embedding = [] }) {
   if (!text || !embedding) {
     throw new Error('text and embedding required');
   }
 
-  // Always store in inMemoryEmbeddings for fast local retrieval
+  // Always store in bounded inMemoryEmbeddings for fast local retrieval
   const memRecord = {
-    id: `mem_emb_${Date.now()}`,
+    id: createUniqueEmbeddingId(),
     userId,
     sourceId,
     text,
     embedding,
     createdAt: new Date()
   };
-  inMemoryEmbeddings.unshift(memRecord);
+  addToMemoryCache(memRecord);
 
   if (!isFirebaseConfigured()) {
     return { success: true, mode: 'in_memory_sandbox', id: memRecord.id };
@@ -52,7 +76,8 @@ export async function queryTopK({ userId = 'default_user', queryEmbedding = [], 
     return num / (Math.sqrt(ad) * Math.sqrt(bd) + 1e-12);
   }
 
-  let candidates = inMemoryEmbeddings.filter(e => e.userId === userId || e.userId === 'default_user');
+  const memCandidates = inMemoryEmbeddings.filter(e => e.userId === userId);
+  let firestoreCandidates = [];
 
   if (isFirebaseConfigured()) {
     try {
@@ -65,11 +90,13 @@ export async function queryTopK({ userId = 'default_user', queryEmbedding = [], 
         .where('createdAt', '>=', cutoff)
         .get();
 
-      snapshot.forEach(doc => candidates.push({ id: doc.id, ...doc.data() }));
+      snapshot.forEach(doc => firestoreCandidates.push({ id: doc.id, ...doc.data() }));
     } catch (e) {
       console.warn('⚠️ Firestore queryTopK fallback:', e.message);
     }
   }
+
+  const candidates = deduplicateCandidates([...firestoreCandidates, ...memCandidates]);
 
   const scored = candidates.map(c => ({
     id: c.id,
@@ -82,18 +109,19 @@ export async function queryTopK({ userId = 'default_user', queryEmbedding = [], 
 }
 
 export async function fetchAllForUser(userId = 'default_user') {
-  let out = inMemoryEmbeddings.filter(e => e.userId === userId || e.userId === 'default_user');
+  const memOut = inMemoryEmbeddings.filter(e => e.userId === userId);
+  let firestoreOut = [];
 
   if (isFirebaseConfigured()) {
     try {
       const db = getFirestore();
       const snapshot = await db.collection(COLLECTION).where('userId', '==', userId).orderBy('createdAt', 'desc').get();
-      snapshot.forEach(d => out.push({ id: d.id, ...d.data() }));
+      snapshot.forEach(d => firestoreOut.push({ id: d.id, ...d.data() }));
     } catch (e) {
       console.warn('⚠️ Firestore fetchAllForUser fallback:', e.message);
     }
   }
-  return out;
+  return deduplicateCandidates([...firestoreOut, ...memOut]);
 }
 
 export async function removeEmbeddingBySourceId(sourceId) {
@@ -105,14 +133,14 @@ export async function removeEmbeddingBySourceId(sourceId) {
     }
   }
 
-  // 2. Firestore embeddings removal
+  // 2. Firestore embeddings removal (awaited safely)
   if (isFirebaseConfigured()) {
     try {
       const db = getFirestore();
       const snapshot = await db.collection(COLLECTION).where('sourceId', '==', sourceId).get();
-      snapshot.forEach(d => {
-        try { d.ref.delete(); } catch (_) {}
-      });
+      const deletes = [];
+      snapshot.forEach(d => deletes.push(d.ref.delete()));
+      await Promise.allSettled(deletes);
     } catch (e) {
       console.warn('⚠️ Firestore vector remove fallback:', e.message);
     }

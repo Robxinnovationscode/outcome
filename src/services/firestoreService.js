@@ -1,24 +1,83 @@
 import { getFirestore, isFirebaseConfigured } from '../config/firebase.js';
 
-// ── Server-Sent Events (SSE) — notify connected browser tabs after any CRUD ──
-const sseClients = new Set();
+// ── Server-Sent Events (SSE) — notify connected browser tabs after any CRUD (user-scoped) ──
+const sseClientsByUser = new Map(); // userId -> Set<res>
+const sseLegacyClients = new Set(); // clients that connected without a userId
 
-export function registerSseClient(res) {
+export function registerSseClient(res, userId = null) {
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache');
   res.setHeader('Connection', 'keep-alive');
   res.setHeader('X-Accel-Buffering', 'no'); // disable Nginx buffering
   res.flushHeaders();
   // Heartbeat every 25s to keep connection alive through proxies
-  const heartbeat = setInterval(() => res.write(':heartbeat\n\n'), 25000);
-  sseClients.add(res);
-  res.on('close', () => { clearInterval(heartbeat); sseClients.delete(res); });
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(':heartbeat\n\n');
+    } catch (_) {
+      cleanup();
+    }
+  }, 25000);
+  if (typeof heartbeat.unref === 'function') heartbeat.unref();
+
+  const normalizedUserId = userId ? String(userId) : null;
+  if (normalizedUserId) {
+    if (!sseClientsByUser.has(normalizedUserId)) {
+      sseClientsByUser.set(normalizedUserId, new Set());
+    }
+    sseClientsByUser.get(normalizedUserId).add(res);
+  } else {
+    sseLegacyClients.add(res);
+  }
+
+  let cleaned = false;
+  const cleanup = () => {
+    if (cleaned) return;
+    cleaned = true;
+    clearInterval(heartbeat);
+    if (normalizedUserId) {
+      const bucket = sseClientsByUser.get(normalizedUserId);
+      if (bucket) {
+        bucket.delete(res);
+        if (bucket.size === 0) sseClientsByUser.delete(normalizedUserId);
+      }
+    } else {
+      sseLegacyClients.delete(res);
+    }
+  };
+
+  res.on('close', cleanup);
+  res.on('error', cleanup);
 }
 
 export function broadcastCrudEvent(event) {
   const payload = `data: ${JSON.stringify(event)}\n\n`;
-  for (const client of sseClients) {
-    try { client.write(payload); } catch (_) { sseClients.delete(client); }
+  const targetUserId = event?.userId ? String(event.userId) : null;
+
+  if (targetUserId) {
+    const bucket = sseClientsByUser.get(targetUserId);
+    if (bucket) {
+      for (const client of bucket) {
+        try {
+          client.write(payload);
+        } catch (_) {
+          bucket.delete(client);
+        }
+      }
+      if (bucket.size === 0) sseClientsByUser.delete(targetUserId);
+    }
+  }
+
+  // Legacy clients connected without ?userId= receive only a generic refresh signal (no user data)
+  if (sseLegacyClients.size > 0) {
+    const minimalPayload = `data: ${JSON.stringify({ type: 'refresh', timestamp: new Date().toISOString() })}\n\n`;
+    for (const client of sseLegacyClients) {
+      try {
+        client.write(minimalPayload);
+      } catch (_) {
+        sseLegacyClients.delete(client);
+      }
+    }
   }
 }
 
@@ -525,37 +584,38 @@ export async function fetchAllTransactions(userId = 'default_user') {
   const db = getFirestore();
   try {
     const seenIds = new Set();
-    // 1. Read from main mobile collection: users/{userId}/transactions
-    try {
-      const mainSnap = await db.collection(`users/${userId}/transactions`).orderBy('date', 'desc').limit(50).get();
-      mainSnap.forEach(doc => {
-        const data = doc.data();
-        seenIds.add(doc.id);
-        if (data.subCollectionDocId) seenIds.add(data.subCollectionDocId);
-        if (data.investmentDocId) seenIds.add(data.investmentDocId);
-        const rawType = (data.type || '').toLowerCase();
-        const txType = rawType === 'income' ? 'income' : (rawType === 'investment' ? 'investment' : 'expense');
-        allRecords.push({
-          id: doc.id,
-          amount: typeof data.amount === 'number' ? data.amount : parseFloat(data.amount) || 0,
-          category: data.category || data.name || data.subType || 'General',
-          transaction_type: txType,
-          date: data.date || new Date().toISOString().split('T')[0],
-          notes: data.notes || '',
-          source: data.source || 'mobile_app',
-          confidence: data.confidence || 1.0,
-          createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : data.createdAt,
-          updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : data.updatedAt
-        });
-      });
-    } catch (mErr) {
-      throw mErr;
-    }
 
-    // 2. Also read from subcollections for backward compatibility
-    for (const col of collections) {
-      const path = `users/${userId}/${col}`;
-      const snap = await db.collection(path).get();
+    // Fetch main mobile collection and legacy subcollections concurrently
+    const [mainSnap, ...subSnaps] = await Promise.all([
+      db.collection(`users/${userId}/transactions`).orderBy('date', 'desc').limit(50).get(),
+      ...collections.map((col) => db.collection(`users/${userId}/${col}`).get())
+    ]);
+
+    // 1. Process main mobile collection first so dedup matches prior behavior
+    mainSnap.forEach(doc => {
+      const data = doc.data();
+      seenIds.add(doc.id);
+      if (data.subCollectionDocId) seenIds.add(data.subCollectionDocId);
+      if (data.investmentDocId) seenIds.add(data.investmentDocId);
+      const rawType = (data.type || '').toLowerCase();
+      const txType = rawType === 'income' ? 'income' : (rawType === 'investment' ? 'investment' : 'expense');
+      allRecords.push({
+        id: doc.id,
+        amount: typeof data.amount === 'number' ? data.amount : parseFloat(data.amount) || 0,
+        category: data.category || data.name || data.subType || 'General',
+        transaction_type: txType,
+        date: data.date || new Date().toISOString().split('T')[0],
+        notes: data.notes || '',
+        source: data.source || 'mobile_app',
+        confidence: data.confidence || 1.0,
+        createdAt: data.createdAt?.toDate ? data.createdAt.toDate().toISOString() : data.createdAt,
+        updatedAt: data.updatedAt?.toDate ? data.updatedAt.toDate().toISOString() : data.updatedAt
+      });
+    });
+
+    // 2. Merge legacy subcollection documents not already represented in main transactions
+    collections.forEach((col, idx) => {
+      const snap = subSnaps[idx];
       snap.forEach(doc => {
         if (!seenIds.has(doc.id)) {
           seenIds.add(doc.id);
@@ -569,7 +629,8 @@ export async function fetchAllTransactions(userId = 'default_user') {
           });
         }
       });
-    }
+    });
+
     allRecords.sort((a, b) => new Date(b.createdAt || b.date) - new Date(a.createdAt || a.date));
     return allRecords;
   } catch (e) {

@@ -6,14 +6,15 @@ import { createParticipantToken, getLiveKitUrl } from '../services/livekitTokenS
 import { CATEGORY_TAXONOMY, CATEGORY_SUBITEMS, DEFAULT_CONFIDENCE_THRESHOLD } from '../config/constants.js';
 import { ingestTextForRag, queryRag, summarizeFullHistory, callLLM } from '../services/ragService.js';
 import { detectLanguage, generateLocalizedSpokenResponse, generateLocalizedFollowUp } from '../services/languageService.js';
-import { getGeminiApiKeys, hasGeminiApiKey } from '../services/geminiClient.js';
+import { getGeminiApiKeys, getGeminiKeyPoolStatus, hasGeminiApiKey } from '../services/geminiClient.js';
 
 /**
  * Controller: Server-Sent Events — live ledger refresh stream
  * Clients subscribe once; any CRUD event auto-pushes a refresh signal.
  */
 export function ledgerEventsStream(req, res) {
-  registerSseClient(res);
+  const userId = req.query?.userId || req.user?.uid || null;
+  registerSseClient(res, userId);
   // Send an initial connected event so the client knows the stream is ready
   res.write(`data: ${JSON.stringify({ type: 'connected', timestamp: new Date().toISOString() })}\n\n`);
 }
@@ -514,16 +515,14 @@ export async function conversationalAgent(req, res) {
     // 3. Intent: QUERY / RAG SUMMARY
     else if (isSummary || (isQuery && !/\b(spent|paid|bought|received|credited|invested|kuduthen|vanginen|diya|mila)\b/i.test(lower))) {
       action_performed = 'query';
-      const allTx = await fetchAllTransactions(userId);
+      const [allTx, ragRes] = await Promise.all([
+        fetchAllTransactions(userId),
+        queryRag({ userId, query: text, k: 4 }).catch(() => null)
+      ]);
       const totalExp = allTx.filter(t => t.transaction_type === 'expense').reduce((acc, t) => acc + (t.amount || 0), 0);
       const totalInc = allTx.filter(t => t.transaction_type === 'income').reduce((acc, t) => acc + (t.amount || 0), 0);
       const totalInv = allTx.filter(t => t.transaction_type === 'investment').reduce((acc, t) => acc + (t.amount || 0), 0);
-
-      try {
-        ragResult = await queryRag({ userId, query: text, k: 4 });
-      } catch (e) {
-        // ignore
-      }
+      ragResult = ragRes;
 
       spokenResponse = generateLocalizedSpokenResponse({
         action: 'query',
@@ -715,6 +714,7 @@ export function getHealth(req, res) {
     nlu_enabled: true,
     llm_enabled: Boolean(process.env.OPENAI_API_KEY || hasGeminiApiKey()),
     gemini_keys_configured: getGeminiApiKeys().length,
+    gemini_keys_healthy: getGeminiKeyPoolStatus().healthy,
     stt_provider: process.env.OPENAI_API_KEY ? 'OpenAI Whisper' : (process.env.GROQ_API_KEY ? 'Groq Whisper' : 'Gemini Flash STT')
   });
 }

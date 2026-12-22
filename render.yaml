@@ -2,8 +2,11 @@ services:
   - type: web
     name: ligthson-voice-agent-api
     env: node
-    buildCommand: npm install
+    buildCommand: npm install --omit=dev
     startCommand: node src/server.js
+    healthCheckPath: /health
     envVars:
+      - key: NODE_ENV
+        value: production
       - key: PORT
         value: 3000

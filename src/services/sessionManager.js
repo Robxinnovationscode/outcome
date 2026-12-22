@@ -4,12 +4,25 @@
  */
 
 class SessionManager {
-  constructor(ttlMinutes = 15) {
+  constructor(ttlMinutes = 15, maxSessions = 10000) {
     this.sessions = new Map();
     this.ttlMs = ttlMinutes * 60 * 1000;
+    this.maxSessions = maxSessions;
+    // Periodically sweep expired sessions without keeping the event loop alive
+    this.cleanupTimer = setInterval(() => this.cleanupExpired(), Math.min(this.ttlMs, 5 * 60 * 1000));
+    if (typeof this.cleanupTimer.unref === 'function') {
+      this.cleanupTimer.unref();
+    }
   }
 
   createSession(sessionId, initialContext = {}) {
+    if (this.sessions.size >= this.maxSessions) {
+      this.cleanupExpired();
+      if (this.sessions.size >= this.maxSessions) {
+        const oldestKey = this.sessions.keys().next().value;
+        if (oldestKey !== undefined) this.sessions.delete(oldestKey);
+      }
+    }
     const session = {
       sessionId,
       context: { ...initialContext },
