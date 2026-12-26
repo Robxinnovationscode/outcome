@@ -24,7 +24,7 @@ export const initializeFirebase = () => {
   }
 
   try {
-    const targetProjectId = process.env.FIREBASE_PROJECT_ID || 'ligthson-93799';
+    const targetProjectId = process.env.FIREBASE_PROJECT_ID || 'lights---personal-finance-app';
 
     // 1. Try Service Account JSON from FIREBASE_SERVICE_ACCOUNT_KEY (raw JSON or base64 encoded)
     if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
@@ -46,8 +46,9 @@ export const initializeFirebase = () => {
       }
     }
 
-    // 2. Try Service Account JSON file path from ENV or root if valid
-    const keyPath = process.env.FIREBASE_KEY_PATH || path.join(process.cwd(), 'google-services.json');
+    // 2. Try Service Account JSON file path from ENV or default local secrets file
+    const defaultSecretsPath = path.join(process.cwd(), 'secrets', 'firebase-admin.json');
+    const keyPath = process.env.FIREBASE_KEY_PATH || (fs.existsSync(defaultSecretsPath) ? defaultSecretsPath : path.join(process.cwd(), 'google-services.json'));
     if (fs.existsSync(keyPath)) {
       try {
         const serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
@@ -65,9 +66,9 @@ export const initializeFirebase = () => {
       }
     }
 
-    // 3. Direct Application Firebase Config (matching mobile app ligthson-93799)
+    // 3. Direct Application Firebase REST Config (requires explicit FIREBASE_API_KEY)
     const projectId = targetProjectId;
-    const apiKey = process.env.FIREBASE_API_KEY || 'AIzaSyDDP2HdqDJ1jpay63UOY3E8dtrb3EUFxG4';
+    const apiKey = process.env.FIREBASE_API_KEY;
 
     if (projectId && apiKey) {
       db = createFirestoreRestClient({ projectId, apiKey });
