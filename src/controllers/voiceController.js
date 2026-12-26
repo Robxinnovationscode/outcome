@@ -25,7 +25,15 @@ export function ledgerEventsStream(req, res) {
 export async function processAudio(req, res) {
   try {
     const file = req.file;
-    const { audioBase64, userId = 'default_user', model = 'A', autoCommit = false, customTaxonomy, language } = req.body;
+    const {
+      audioBase64,
+      userId = req.user?.uid || 'default_user',
+      model = 'A',
+      autoCommit = false,
+      customTaxonomy,
+      language,
+      requestId
+    } = req.body;
 
     if (!file && !audioBase64) {
       return res.status(400).json({
@@ -34,7 +42,7 @@ export async function processAudio(req, res) {
     }
 
     // 1. Speech-to-Text Transcription
-    const sttResult = await transcribeAudio({ file, audioBase64 });
+    const sttResult = await transcribeAudio({ file, audioBase64, language });
     const rawTranscript = sttResult.transcript;
 
     const detectedLang = (language && language !== 'auto') ? language : detectLanguage(rawTranscript || '');
@@ -76,18 +84,21 @@ export async function processAudio(req, res) {
       });
 
       if (String(model).toUpperCase() === 'B' || autoCommit === true || String(autoCommit).toLowerCase() === 'true') {
-        dbResult = await executeFirestoreCRUD('create', parsedData, userId);
+        dbResult = await executeFirestoreCRUD('create', { ...parsedData, requestId }, userId);
         if (!dbResult.success) {
           return res.status(400).json({ success: false, error: dbResult.error, db_execution: dbResult });
         }
-        // Ingest into RAG
-        try {
-          await ingestTextForRag({
-            userId,
-            text: `${parsedData.transaction_type} of ₹${parsedData.amount} for ${parsedData.category} on ${parsedData.date}. Notes: ${parsedData.notes}`
-          });
-        } catch (e) {
-          // ignore rag error
+        // Ingest into RAG (skip duplicate retries, attach sourceId for clean deletes)
+        if (!dbResult.duplicate_prevented) {
+          try {
+            await ingestTextForRag({
+              userId,
+              sourceId: dbResult.docId,
+              text: `${parsedData.transaction_type} of ₹${parsedData.amount} for ${parsedData.category} on ${parsedData.date}. Notes: ${parsedData.notes}`
+            });
+          } catch (e) {
+            // ignore rag error
+          }
         }
       }
     }
@@ -102,7 +113,8 @@ export async function processAudio(req, res) {
       follow_up_question: confirmationMessage,
       parsedData,
       ...parsedData,
-      model_used: model.toUpperCase(),
+      model_used: String(model).toUpperCase(),
+      auto_committed: Boolean(dbResult?.success),
       db_execution: dbResult
     });
   } catch (error) {
@@ -119,13 +131,14 @@ export async function processText(req, res) {
     const {
       text,
       sessionId,
-      userId = 'default_user',
+      userId = req.user?.uid || 'default_user',
       model = 'A',
       autoCommit = false,
-      customTaxonomy
-    } = req.body;
+      customTaxonomy,
+      requestId
+    } = req.body || {};
 
-    if (!text || text.trim() === '') {
+    if (!text || typeof text !== 'string' || text.trim() === '') {
       return res.status(400).json({ error: 'Text utterance string is required.' });
     }
 
@@ -168,17 +181,20 @@ export async function processText(req, res) {
 
     let dbResult = null;
     if (String(model).toUpperCase() === 'B' || autoCommit === true || String(autoCommit).toLowerCase() === 'true') {
-      dbResult = await executeFirestoreCRUD('create', parsedData, userId);
+      dbResult = await executeFirestoreCRUD('create', { ...parsedData, requestId }, userId);
       if (!dbResult.success) {
         return res.status(400).json({ success: false, error: dbResult.error, db_execution: dbResult });
       }
-      try {
-        await ingestTextForRag({
-          userId,
-          text: `${parsedData.transaction_type} of ₹${parsedData.amount} for ${parsedData.category} on ${parsedData.date}. Notes: ${parsedData.notes}`
-        });
-      } catch (e) {
-        // ignore rag error
+      if (!dbResult.duplicate_prevented) {
+        try {
+          await ingestTextForRag({
+            userId,
+            sourceId: dbResult.docId,
+            text: `${parsedData.transaction_type} of ₹${parsedData.amount} for ${parsedData.category} on ${parsedData.date}. Notes: ${parsedData.notes}`
+          });
+        } catch (e) {
+          // ignore rag error
+        }
       }
     }
 
@@ -187,7 +203,8 @@ export async function processText(req, res) {
       requires_clarification: false,
       raw_transcript: text,
       ...parsedData,
-      model_used: model.toUpperCase(),
+      model_used: String(model).toUpperCase(),
+      auto_committed: Boolean(dbResult?.success),
       confirmation_spoken: confirmationText,
       db_execution: dbResult
     });
@@ -202,8 +219,8 @@ export async function processText(req, res) {
  */
 export async function parseOnly(req, res) {
   try {
-    const { text, customTaxonomy } = req.body;
-    if (!text) {
+    const { text, customTaxonomy } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({ error: 'Field "text" is required for parse endpoint.' });
     }
 
@@ -223,7 +240,7 @@ export async function parseOnly(req, res) {
  */
 export async function confirmCommit(req, res) {
   try {
-    const { parsedData, userId = req.user?.uid || 'default_user', operation = 'create' } = req.body;
+    const { parsedData, userId = req.user?.uid || 'default_user', operation = 'create' } = req.body || {};
     if (!parsedData || typeof parsedData !== 'object' || Array.isArray(parsedData)) {
       return res.status(400).json({ success: false, committed: false, error: 'parsedData must be a record object.' });
     }
@@ -264,8 +281,8 @@ export async function confirmCommit(req, res) {
  */
 export async function querySpending(req, res) {
   try {
-    const { queryText, userId = 'default_user' } = req.body;
-    if (!queryText) {
+    const { queryText, userId = req.user?.uid || 'default_user' } = req.body || {};
+    if (!queryText || typeof queryText !== 'string' || !queryText.trim()) {
       return res.status(400).json({ error: 'queryText is required.' });
     }
 
@@ -315,8 +332,9 @@ export async function listAllTransactions(req, res) {
  */
 export async function createTransactionDirect(req, res) {
   try {
-    const userId = req.user?.uid || req.body.userId || 'default_user';
-    const result = await executeFirestoreCRUD('create', req.body, userId);
+    const body = req.body || {};
+    const userId = req.user?.uid || body.userId || 'default_user';
+    const result = await executeFirestoreCRUD('create', body, userId);
     if (!result.success) return res.status(400).json({ success: false, error: result.error, result });
     return res.status(201).json({ success: true, result });
   } catch (error) {
@@ -402,8 +420,8 @@ export async function createVoiceToken(req, res) {
 /** RAG Endpoints */
 export async function ragIngest(req, res) {
   try {
-    const { userId = 'default_user', sourceId = null, text } = req.body;
-    if (!text) return res.status(400).json({ success: false, message: 'text required' });
+    const { userId = req.user?.uid || 'default_user', sourceId = null, text } = req.body || {};
+    if (!text || typeof text !== 'string' || !text.trim()) return res.status(400).json({ success: false, message: 'text required' });
     const result = await ingestTextForRag({ userId, sourceId, text });
     return res.status(200).json({ success: true, result });
   } catch (err) {
@@ -414,8 +432,8 @@ export async function ragIngest(req, res) {
 
 export async function ragQuery(req, res) {
   try {
-    const { userId = 'default_user', query = '', k = 4 } = req.body;
-    if (!query) return res.status(400).json({ success: false, message: 'query required' });
+    const { userId = req.user?.uid || 'default_user', query = '', k = 4 } = req.body || {};
+    if (!query || typeof query !== 'string' || !query.trim()) return res.status(400).json({ success: false, message: 'query required' });
     const out = await queryRag({ userId, query, k });
     return res.status(200).json({ success: true, ...out });
   } catch (err) {
@@ -426,7 +444,7 @@ export async function ragQuery(req, res) {
 
 export async function ragFullSummary(req, res) {
   try {
-    const { userId = 'default_user' } = req.body;
+    const { userId = req.user?.uid || 'default_user' } = req.body || {};
     const out = await summarizeFullHistory({ userId });
     return res.status(200).json({ success: true, ...out });
   } catch (err) {
@@ -440,8 +458,9 @@ export async function ragFullSummary(req, res) {
  */
 export async function conversationalAgent(req, res) {
   try {
-    const { text, userId = req.user?.uid || 'default_user', sessionId, model = 'A', autoCommit = false } = req.body;
-    if (!text || text.trim() === '') {
+    const body = req.body || {};
+    const { text, userId = req.user?.uid || 'default_user', sessionId, model = 'A', autoCommit = false } = body;
+    if (!text || typeof text !== 'string' || text.trim() === '') {
       return res.status(400).json({ success: false, error: 'text is required' });
     }
 
@@ -456,7 +475,10 @@ export async function conversationalAgent(req, res) {
     const isQuery = /\b(what|how much|total|show|list|summary|spending|expenses|tell me|kitna|dekhao|kya|evvalavu|evlo|sollinga|kaatu)\b/i.test(lower);
     const isSummary = /\b(summary|overview|health|report|analysis|advice|motham|mothatham)\b/i.test(lower);
     const shouldCommit = autoCommit === true || String(autoCommit).toLowerCase() === 'true' || String(model).toUpperCase() === 'B';
-    const requestedId = text.match(/\b(?:record|transaction|investment|goal)?\s*id\s*[:#]?\s*([A-Za-z0-9_-]{5,})\b/i)?.[1];
+    const requestedIdMatch = text.match(/\b(?:record|transaction|investment|goal)?\s*id\s*[:#]?\s*([A-Za-z0-9_-]{5,})\b/i);
+    const requestedId = requestedIdMatch?.[1];
+    // Strip the ID phrase before NLU so digits/letters inside IDs never pollute amount or category parsing
+    const textForNlu = requestedIdMatch ? text.replace(requestedIdMatch[0], ' ').replace(/\s+/g, ' ').trim() : text;
 
     let action_performed = 'create';
     let spokenResponse = '';
@@ -467,17 +489,19 @@ export async function conversationalAgent(req, res) {
     // 1. Intent: DELETE
     if (isDelete) {
       action_performed = 'delete';
-      parsedData = await parseUtterance(text, {});
+      parsedData = await parseUtterance(textForNlu, {});
       parsedData.entityType = isGoalRequest ? 'goal' : (parsedData.transaction_type === 'investment' ? 'investment' : 'transaction');
       if (requestedId) parsedData.recordId = requestedId;
       if (!parsedData.recordId) {
+        const msg = 'Please identify the exact record to delete. I will not guess which record you mean.';
         return res.status(200).json({
           success: true,
           action_performed,
           requires_clarification: true,
           detected_language: detectedLang,
           missing_fields: ['recordId'],
-          spokenResponse: 'Please identify the exact record to delete. I will not guess which record you mean.',
+          spokenResponse: msg,
+          follow_up_question: msg,
           parsedData
         });
       }
@@ -491,17 +515,19 @@ export async function conversationalAgent(req, res) {
     // 2. Intent: UPDATE
     else if (isUpdate) {
       action_performed = 'update';
-      parsedData = await parseUtterance(text, {});
+      parsedData = await parseUtterance(textForNlu, {});
       parsedData.entityType = isGoalRequest ? 'goal' : (parsedData.transaction_type === 'investment' ? 'investment' : 'transaction');
       if (requestedId) parsedData.recordId = requestedId;
       if (!parsedData.recordId) {
+        const msg = 'Please identify the exact record to update. I will not guess which record you mean.';
         return res.status(200).json({
           success: true,
           action_performed,
           requires_clarification: true,
           detected_language: detectedLang,
           missing_fields: ['recordId'],
-          spokenResponse: 'Please identify the exact record to update. I will not guess which record you mean.',
+          spokenResponse: msg,
+          follow_up_question: msg,
           parsedData
         });
       }
@@ -646,6 +672,7 @@ export async function conversationalAgent(req, res) {
       success: true,
       action_performed,
       detected_language: detectedLang,
+      ...(req.body.stt_provider ? { stt_provider: req.body.stt_provider, raw_transcript: req.body.text } : {}),
       spokenResponse,
       confirmation_spoken: spokenResponse,
       parsedData,
@@ -671,10 +698,12 @@ export async function agentProcessText(req, res) {
 export async function agentProcessAudio(req, res) {
   try {
     const file = req.file;
-    const { audioBase64, userId = 'default_user' } = req.body;
+    const body = req.body || {};
+    const { audioBase64, language } = body;
+    const userId = body.userId || req.user?.uid || 'default_user';
     if (!file && !audioBase64) return res.status(400).json({ success: false, message: 'audio required' });
 
-    const stt = await transcribeAudio({ file, audioBase64 });
+    const stt = await transcribeAudio({ file, audioBase64, language });
 
     // If STT returned null (no provider configured or silent audio), respond gracefully
     if (!stt.transcript) {
@@ -688,8 +717,7 @@ export async function agentProcessAudio(req, res) {
       });
     }
 
-    req.body.text = stt.transcript;
-    req.body.userId = userId;
+    req.body = { ...body, text: stt.transcript, userId, stt_provider: stt.stt_provider };
     return conversationalAgent(req, res);
   } catch (err) {
     console.error('Agent audio process failed:', err.message || err);

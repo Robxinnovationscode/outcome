@@ -50,17 +50,56 @@ function detectAudioMimeType(buffer, file) {
   if (origName.endsWith('.ogg')) return 'audio/ogg';
 
   // 3. Check mimetype string hints
-  if (rawMime.includes('m4a') || rawMime.includes('mp4') || rawMime.includes('3gp') || rawMime.includes('caf')) {
+  if (rawMime.includes('m4a') || rawMime.includes('x-m4a') || rawMime.includes('mp4') || rawMime.includes('3gp') || rawMime.includes('caf')) {
     return 'audio/mp4';
   }
-  if (rawMime.includes('wav')) return 'audio/wav';
+  if (rawMime.includes('wav') || rawMime.includes('x-wav')) return 'audio/wav';
   if (rawMime.includes('mp3') || rawMime.includes('mpeg')) return 'audio/mp3';
   if (rawMime.includes('aac')) return 'audio/aac';
   if (rawMime.includes('webm')) return 'audio/webm';
   if (rawMime.includes('ogg')) return 'audio/ogg';
+  if (rawMime.includes('flac')) return 'audio/flac';
 
   // Default fallback for mobile recordings
   return 'audio/mp4';
+}
+
+function parseDataUrlAudio(audioBase64) {
+  const str = String(audioBase64 || '').trim();
+  // Handles data:audio/webm;codecs=opus;base64,... and data:audio/x-m4a;base64,...
+  const match = str.match(/^data:(audio\/[^;,\s]+)(?:;[^,]+)*;base64,([\s\S]*)$/i);
+  if (match) {
+    return {
+      declaredMime: match[1].toLowerCase(),
+      buffer: Buffer.from(match[2].trim(), 'base64')
+    };
+  }
+  return {
+    declaredMime: null,
+    buffer: Buffer.from(str, 'base64')
+  };
+}
+
+function isSilentTranscript(text) {
+  const cleaned = String(text || '')
+    .trim()
+    .replace(/^['"`.,!?\s]+|['"`.,!?\s]+$/g, '');
+  if (!cleaned) return true;
+  // Match standalone "SILENT" only — never discard real sentences containing the word "silent"
+  return /^silent$/i.test(cleaned);
+}
+
+function buildSttPrompt(language) {
+  const langHint = language && language !== 'auto'
+    ? `\nHint: The user likely selected language "${language}".`
+    : '';
+  return `You are an accurate multilingual speech-to-text transcriber for a personal finance assistant. The user may speak in English, Tamil (தமிழ்), Tanglish (Tamil in English alphabet, e.g. "maligaiku 350 rooba kuduthen"), Hindi (हिंदी), or Hinglish (e.g. "sabzi ke liye 250 rupaye").${langHint}
+
+Instructions:
+1. Transcribe the exact words spoken by the user.
+2. If spoken in Tanglish or Tamil, write the transcript faithfully.
+3. If the audio is silent or unintelligible noise, reply ONLY with the word: SILENT.
+4. Return ONLY the transcribed text, nothing else.`;
 }
 
 /**
@@ -77,18 +116,20 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
     return { transcript: file, confidence: 1.0, stt_provider: 'text_input' };
   }
 
-  const getAudioBuffer = () => {
+  const getAudioInput = () => {
     if (file) {
-      return file.buffer ? file.buffer : fs.readFileSync(file.path);
+      return {
+        buffer: file.buffer ? file.buffer : fs.readFileSync(file.path),
+        declaredMime: file.mimetype || null
+      };
     }
     if (audioBase64) {
-      const base64Data = audioBase64.replace(/^data:audio\/\w+;base64,/, '');
-      return Buffer.from(base64Data, 'base64');
+      return parseDataUrlAudio(audioBase64);
     }
-    return null;
+    return { buffer: null, declaredMime: null };
   };
 
-  const buffer = getAudioBuffer();
+  const { buffer, declaredMime } = getAudioInput();
   if (!buffer || buffer.length === 0) {
     return {
       transcript: null,
@@ -98,7 +139,7 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
     };
   }
 
-  const mimeType = detectAudioMimeType(buffer, file);
+  const mimeType = detectAudioMimeType(buffer, { ...file, mimetype: file?.mimetype || declaredMime });
   console.log(`🎙️ [STT] Processing audio buffer size=${buffer.length} bytes, detected MIME=${mimeType}`);
 
   // 1. Google Gemini Flash Native Audio Speech-to-Text (with multi-key fallback)
@@ -122,7 +163,7 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
                 }
               },
               {
-                text: 'You are an accurate multilingual speech-to-text transcriber for a personal finance assistant. The user may speak in English, Tamil (தமிழ்), Tanglish (Tamil in English alphabet, e.g. "maligaiku 350 rooba kuduthen"), Hindi (हिंदी), or Hinglish (e.g. "sabzi ke liye 250 rupaye").\n\nInstructions:\n1. Transcribe the exact words spoken by the user.\n2. If spoken in Tanglish or Tamil, write the transcript faithfully.\n3. If the audio is silent or unintelligible noise, reply ONLY with the word: SILENT.\n4. Return ONLY the transcribed text, nothing else.'
+                text: buildSttPrompt(language)
               }
             ]
           }],
@@ -133,26 +174,23 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
         }
       });
 
-      let transcript = result.text.trim();
-      console.log(`🎙️ [STT ${result.model} key #${result.keyIndex} Raw Output]: "${transcript}"`);
+      const rawTranscript = result.text.trim();
+      console.log(`🎙️ [STT ${result.model} key #${result.keyIndex} Raw Output]: "${rawTranscript}"`);
 
-      if (
-        transcript.toUpperCase() === 'SILENT' ||
-        transcript.toLowerCase().includes('silent') ||
-        transcript === '""' ||
-        transcript === "''" ||
-        transcript === '.'
-      ) {
-        transcript = '';
-      }
-
-      if (transcript) {
+      if (isSilentTranscript(rawTranscript)) {
         return {
-          transcript,
-          confidence: 0.95,
-          stt_provider: `gemini_${result.model}`
+          transcript: null,
+          confidence: 0,
+          stt_provider: `gemini_${result.model}`,
+          error: "I couldn't detect clear speech in that recording. Please speak and try again!"
         };
       }
+
+      return {
+        transcript: rawTranscript,
+        confidence: 0.95,
+        stt_provider: `gemini_${result.model}`
+      };
     } catch (err) {
       lastProviderError = err;
       console.error('❌ Gemini STT fallback exhausted:', err.message);
@@ -168,12 +206,13 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
 
       formData.append('file', audioBlob, file?.originalname || 'audio.m4a');
       formData.append('model', 'whisper-1');
-      if (language) formData.append('language', language.split('-')[0]);
+      if (language && language !== 'auto') formData.append('language', language.split('-')[0]);
 
       const response = await fetch('https://api.openai.com/v1/audio/transcriptions', {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}` },
-        body: formData
+        body: formData,
+        signal: AbortSignal.timeout(20000)
       });
 
       if (response.ok) {
@@ -204,7 +243,8 @@ export async function transcribeAudio({ file, audioBase64, language = 'en' }) {
       const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST',
         headers: { Authorization: `Bearer ${apiKey}` },
-        body: formData
+        body: formData,
+        signal: AbortSignal.timeout(20000)
       });
 
       if (response.ok) {

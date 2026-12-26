@@ -78,11 +78,38 @@ app.get('/health', (req, res) => {
   res.json({ status: 'online', timestamp: new Date().toISOString() });
 });
 
+// JSON 404 handler for unknown API routes
+app.use(['/api/voice', '/api'], (req, res) => {
+  return res.status(404).json({
+    success: false,
+    error: 'Not Found',
+    message: `Route ${req.method} ${req.originalUrl} does not exist.`
+  });
+});
+
 // Global Express Error Handler for Serverless Safety
 app.use((err, req, res, next) => {
-  console.error('❌ Serverless Uncaught Error:', err);
-  res.status(500).json({
-    error: 'Internal Server Error',
+  if (err?.type === 'entity.parse.failed' || (err instanceof SyntaxError && err.status === 400)) {
+    return res.status(400).json({
+      success: false,
+      error: 'Invalid JSON payload',
+      message: err.message
+    });
+  }
+  if (err?.type === 'entity.too.large' || err?.code === 'LIMIT_FILE_SIZE') {
+    return res.status(413).json({
+      success: false,
+      error: 'Payload Too Large',
+      message: err.message || 'Uploaded payload exceeds the allowed size limit.'
+    });
+  }
+  const statusCode = Number(err?.statusCode || err?.status) || 500;
+  if (statusCode >= 500) {
+    console.error('❌ Serverless Uncaught Error:', err);
+  }
+  return res.status(statusCode).json({
+    success: false,
+    error: statusCode >= 500 ? 'Internal Server Error' : (err.name || 'Request Error'),
     message: err.message || 'An unexpected error occurred during function invocation'
   });
 });

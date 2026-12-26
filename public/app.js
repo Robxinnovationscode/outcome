@@ -77,6 +77,12 @@ document.addEventListener('DOMContentLoaded', () => {
   let isMuted = false;
   let speechRecognizer = null;
   let isRecognizing = false;
+  let isProcessingTurn = false;
+  let useServerSttFallback = false;
+  let mediaRecorder = null;
+  let mediaRecorderChunks = [];
+  let mediaRecorderStream = null;
+  let isRecordingAudio = false;
   let allTransactions = [];
   let currentFilter = 'all';
   let turnCount = 0;
@@ -406,7 +412,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // Voice Session Connection Handler
   talkBtn.addEventListener('click', async () => {
-    if (!isCallActive) {
+    if (isRecordingAudio) {
+      stopServerSttRecording();
+    } else if (!isCallActive) {
       await startVoiceSession();
     } else {
       startListeningTurn();
@@ -507,6 +515,7 @@ document.addEventListener('DOMContentLoaded', () => {
       // Proactive greeting — immediately speak and then listen, no gap
       speakAssistantResponse(
         "Hey! I'm your finance assistant. What did you spend money on today? Just say something like — groceries, food, auto, or petrol.",
+        detectedLang || 'en-IN',
         () => { startListeningTurn(); }
       );
       // Do NOT call startListeningTurn here — it's called in the callback above
@@ -580,6 +589,13 @@ document.addEventListener('DOMContentLoaded', () => {
     if (speechRecognizer && isRecognizing) {
       try { speechRecognizer.stop(); } catch (e) {}
     }
+    if (mediaRecorder && isRecordingAudio) {
+      try { mediaRecorder.stop(); } catch (e) {}
+    }
+    if (mediaRecorderStream) {
+      try { mediaRecorderStream.getTracks().forEach(t => t.stop()); } catch (e) {}
+      mediaRecorderStream = null;
+    }
     if (visualizerAnimFrame) {
       cancelAnimationFrame(visualizerAnimFrame);
     }
@@ -633,9 +649,16 @@ document.addEventListener('DOMContentLoaded', () => {
     // Sync inline mic button + status row
     const inlineMicBtnEl = document.getElementById('inline-mic-btn');
     const inlineMicIconEl = document.getElementById('inline-mic-icon');
+    const inlineMicTextEl = document.getElementById('inline-mic-text');
     const micDotEl = document.getElementById('mic-status-dot');
     const micLabelEl = document.getElementById('mic-status-label');
     const formV2 = document.querySelector('.chat-input-form-v2');
+
+    if (inlineMicTextEl) {
+      inlineMicTextEl.textContent = isRecordingAudio
+        ? 'Stop & Send Recording'
+        : (state === 'listening' ? 'Listening... (Tap to Stop)' : 'Continue with Voice (Tap to Speak)');
+    }
 
     if (state === 'listening') {
       avatarEmoji.textContent = '👂';
@@ -687,7 +710,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Web Speech Recognition — Auto Multi-Language (en-IN base catches Tamil/Hindi words too)
+  // Web Speech Recognition — Auto Multi-Language with MediaRecorder -> Server Gemini STT fallback
   function initSpeechRecognition() {
     if ('SpeechRecognition' in window || 'webkitSpeechRecognition' in window) {
       const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -704,33 +727,143 @@ document.addEventListener('DOMContentLoaded', () => {
       };
 
       speechRecognizer.onresult = (event) => {
-        const transcript = event.results[0][0].transcript;
+        const transcript = event.results?.[0]?.[0]?.transcript?.trim() || '';
+        if (!transcript) return;
         // Auto-detect language from what was actually spoken
         detectedLang = detectLanguage(transcript);
         console.log('🗣️ Transcript:', transcript, '| Detected Lang:', detectedLang);
-        utteranceInput.value = transcript;
+        if (utteranceInput) utteranceInput.value = transcript;
         processConversationalTurn(transcript);
       };
 
       speechRecognizer.onerror = (err) => {
-        console.warn('Speech recognition warning:', err.error);
+        const code = err?.error || 'unknown';
+        console.warn('Speech recognition warning:', code);
         isRecognizing = false;
-        if (isCallActive && !isMuted) {
+
+        // Fatal permission/hardware errors — stop infinite retry loop and tell the user clearly
+        if (code === 'not-allowed' || code === 'service-not-allowed') {
+          setAssistantState('muted', 'Microphone permission denied. Please allow mic access in browser settings.');
+          return;
+        }
+        if (code === 'audio-capture') {
+          setAssistantState('muted', 'No microphone detected. Check your audio input device.');
+          return;
+        }
+        // Network error in browser Web Speech API — switch to server-side Gemini STT fallback
+        if (code === 'network') {
+          useServerSttFallback = true;
+          setAssistantState('idle', 'Browser speech service unavailable — tap mic to record and transcribe via Gemini STT.');
+          return;
+        }
+        if (isCallActive && !isMuted && !isProcessingTurn && !window.speechSynthesis?.speaking) {
           setTimeout(startListeningTurn, 600);
         }
       };
 
       speechRecognizer.onend = () => {
         isRecognizing = false;
-        if (isCallActive && !isMuted && !window.speechSynthesis.speaking) {
+        if (isCallActive && !isMuted && !isProcessingTurn && !useServerSttFallback && !window.speechSynthesis?.speaking) {
           setTimeout(startListeningTurn, 400);
         }
       };
+    } else {
+      useServerSttFallback = true;
+      console.warn('Web SpeechRecognition unavailable; using MediaRecorder + Gemini STT fallback.');
+    }
+  }
+
+  async function startServerSttRecording() {
+    if (isRecordingAudio || isProcessingTurn || isMuted) return;
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+      setAssistantState('muted', 'Voice recording is not supported in this browser.');
+      return;
+    }
+    try {
+      mediaRecorderStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredMime = ['audio/webm;codecs=opus', 'audio/webm', 'audio/mp4', 'audio/ogg']
+        .find(m => MediaRecorder.isTypeSupported?.(m));
+      mediaRecorder = preferredMime
+        ? new MediaRecorder(mediaRecorderStream, { mimeType: preferredMime })
+        : new MediaRecorder(mediaRecorderStream);
+      mediaRecorderChunks = [];
+
+      mediaRecorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) mediaRecorderChunks.push(ev.data);
+      };
+
+      mediaRecorder.onstop = async () => {
+        isRecordingAudio = false;
+        const mime = mediaRecorder?.mimeType || preferredMime || 'audio/webm';
+        const blob = new Blob(mediaRecorderChunks, { type: mime });
+        mediaRecorderChunks = [];
+        if (mediaRecorderStream) {
+          mediaRecorderStream.getTracks().forEach(t => t.stop());
+          mediaRecorderStream = null;
+        }
+        if (blob.size === 0) {
+          setAssistantState('idle', 'No audio recorded. Tap mic to try again.');
+          return;
+        }
+        await uploadAudioToAgent(blob, mime);
+      };
+
+      mediaRecorder.start();
+      isRecordingAudio = true;
+      setAssistantState('listening', 'Recording... tap the mic again when done speaking.');
+    } catch (err) {
+      console.error('MediaRecorder start failed:', err);
+      setAssistantState('muted', 'Microphone permission denied or unavailable.');
+    }
+  }
+
+  function stopServerSttRecording() {
+    if (mediaRecorder && isRecordingAudio && mediaRecorder.state !== 'inactive') {
+      try { mediaRecorder.stop(); } catch (_) {}
+    }
+  }
+
+  async function uploadAudioToAgent(blob, mime) {
+    isProcessingTurn = true;
+    setAssistantState('thinking', '🎙️ Transcribing with Gemini STT & updating ledger...');
+    try {
+      const ext = mime.includes('mp4') ? 'm4a' : (mime.includes('ogg') ? 'ogg' : 'webm');
+      const formData = new FormData();
+      formData.append('audio', blob, `voice.${ext}`);
+      formData.append('userId', currentUserId);
+      formData.append('language', selectedLanguage);
+      formData.append('model', 'B');
+      formData.append('autoCommit', 'true');
+      formData.append('requestId', `voice_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+
+      const response = await fetch('/api/voice/agent/process-audio', {
+        method: 'POST',
+        body: formData
+      });
+      const data = await response.json();
+      if (!response.ok || data.success === false) {
+        throw new Error(data.error || data.message || 'Voice transcription failed');
+      }
+      if (data.raw_transcript) {
+        appendDialogMessage('user', data.raw_transcript);
+      }
+      handleAgentResponse(data);
+    } catch (error) {
+      console.error('Server STT error:', error);
+      const errMsg = 'Voice transcription error: ' + error.message;
+      appendDialogMessage('agent', errMsg);
+      setAssistantState('idle', errMsg);
+    } finally {
+      isProcessingTurn = false;
     }
   }
 
   function startListeningTurn() {
-    if (!speechRecognizer || isMuted) return;
+    if (isMuted || isProcessingTurn) return;
+    if (useServerSttFallback || !speechRecognizer) {
+      startServerSttRecording();
+      return;
+    }
     // Dynamically update STT language on each turn to reflect current selection
     if (speechRecognizer.lang !== undefined) {
       speechRecognizer.lang = (selectedLanguage && selectedLanguage !== 'auto') ? selectedLanguage : 'en-IN';
@@ -765,10 +898,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (inlineMicBtn) {
     inlineMicBtn.addEventListener('click', async () => {
-      if (!isCallActive) {
+      if (isRecordingAudio) {
+        stopServerSttRecording();
+      } else if (!isCallActive) {
         // Start voice session
         await startVoiceSession();
-      } else if (isRecognizing) {
+      } else if (isRecognizing && speechRecognizer) {
         // Stop current recognition turn gracefully
         try { speechRecognizer.stop(); } catch (e) {}
       } else {
@@ -778,10 +913,21 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  // Quick conversational prompt chips in hero bar
+  voiceChips.forEach(chip => {
+    chip.addEventListener('click', () => {
+      const t = chip.dataset.text;
+      if (!t) return;
+      if (utteranceInput) utteranceInput.value = t;
+      processConversationalTurn(t);
+    });
+  });
+
   // Hint chips below the input
   document.querySelectorAll('.hint-chip').forEach(chip => {
     chip.addEventListener('click', () => {
       const t = chip.dataset.text;
+      if (!t) return;
       if (utteranceInput) utteranceInput.value = t;
       processConversationalTurn(t);
     });
@@ -819,8 +965,16 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function detectAmountFromText(text) {
-    const m = text.match(/(\d+(?:[.,]\d+)?)\s*(?:k|thousand|hazar|lakh|latcham|ayiram)?/i);
-    return m ? parseFloat(m[1].replace(',', '')) : null;
+    const cleaned = String(text || '').replace(/\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ');
+    const m = cleaned.match(/(\d+(?:[.,]\d+)?)\s*(k|thousand|hazar|lakh|lacs?|latcham|ayiram|aayiram|crore|cr|kodi)?\b/i);
+    if (!m) return null;
+    const base = parseFloat(m[1].replace(',', ''));
+    if (!Number.isFinite(base)) return null;
+    const unit = (m[2] || '').toLowerCase();
+    if (['k', 'thousand', 'hazar', 'ayiram', 'aayiram'].includes(unit)) return base * 1000;
+    if (['lakh', 'lac', 'lacs', 'latcham'].includes(unit)) return base * 100000;
+    if (['crore', 'cr', 'kodi'].includes(unit)) return base * 10000000;
+    return base;
   }
 
   // Conversational Turn Processor (NLU + RAG + Firestore CRUD)
@@ -875,6 +1029,7 @@ document.addEventListener('DOMContentLoaded', () => {
       clarificationBanner.classList.add('hidden');
     }
 
+    isProcessingTurn = true;
     try {
       const response = await fetch('/api/voice/agent/conversation', {
         method: 'POST',
@@ -882,67 +1037,78 @@ document.addEventListener('DOMContentLoaded', () => {
         body: JSON.stringify({
           text: finalText,
           userId: currentUserId,
-          language: selectedLanguage
+          language: selectedLanguage,
+          model: 'B',
+          autoCommit: true,
+          requestId: `turn_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`
         })
       });
 
       const data = await response.json();
-      console.log('🤖 Conversational Agent Output:', data);
-
-      jsonOutput.textContent = JSON.stringify(data, null, 2);
-      if (data.parsedData?.confidence) {
-        confidenceBadge.textContent = `Confidence: ${Math.round(data.parsedData.confidence * 100)}%`;
+      if (!response.ok || data.success === false) {
+        throw new Error(data.error || data.message || `Request failed (${response.status})`);
       }
-
-      if (data.requires_clarification) {
-        clarificationBanner.classList.remove('hidden');
-        clarificationMsg.textContent = data.follow_up_question;
-      } else {
-        clarificationBanner.classList.add('hidden');
-      }
-
-      // Proactively handle clarification_needed from backend too
-      if (data.action_performed === 'clarification_needed' && data.parsedData) {
-        const cat = data.parsedData.category;
-        if (cat && cat !== 'Other') {
-          proactiveContext = { category: cat, type: data.parsedData.transaction_type || 'expense' };
-        }
-      }
-
-      const reply = data.spokenResponse || data.confirmation_spoken || 'Transaction processed successfully.';
-      appendDialogMessage('agent', reply, data.action_performed);
-
-      if (data.transactions) {
-        allTransactions = data.transactions;
-        renderLedger(allTransactions);
-        updateStats(allTransactions);
-      } else {
-        await loadTransactions();
-      }
-
-      if (data.ragResult?.summary) {
-        ragContextBox.innerHTML = `<strong>🧠 RAG Financial Summary:</strong><p>${data.ragResult.summary}</p>`;
-      } else if (data.action_performed === 'create' && data.parsedData) {
-        ragContextBox.innerHTML = `<strong>🧠 Vector Memory Ingested:</strong><p>Embedded: ${data.parsedData.transaction_type} of ₹${data.parsedData.amount} for ${data.parsedData.category} (${data.parsedData.date}).</p>`;
-      }
-
-      const responseLang = data.detected_language || detectedLang || 'en-IN';
-      setAssistantState('speaking', reply);
-      speakAssistantResponse(reply, responseLang, () => {
-        if (isCallActive && !isMuted) {
-          setAssistantState('listening', 'Listening for your next command...');
-          startListeningTurn();
-        } else {
-          setAssistantState('idle', 'Ready for next voice or text input.');
-        }
-      });
-
+      handleAgentResponse(data);
     } catch (error) {
       console.error('Conversation turn error:', error);
       const errMsg = 'Error connecting to agent: ' + error.message;
       appendDialogMessage('agent', errMsg);
       setAssistantState('idle', errMsg);
+    } finally {
+      isProcessingTurn = false;
     }
+  }
+
+  function handleAgentResponse(data) {
+    console.log('🤖 Conversational Agent Output:', data);
+
+    jsonOutput.textContent = JSON.stringify(data, null, 2);
+    if (data.parsedData?.confidence) {
+      confidenceBadge.textContent = `Confidence: ${Math.round(data.parsedData.confidence * 100)}%`;
+    }
+
+    if (data.requires_clarification) {
+      clarificationBanner.classList.remove('hidden');
+      clarificationMsg.textContent = data.follow_up_question || data.spokenResponse || 'Please clarify the transaction details.';
+    } else {
+      clarificationBanner.classList.add('hidden');
+    }
+
+    // Proactively handle clarification_needed from backend too
+    if (data.action_performed === 'clarification_needed' && data.parsedData) {
+      const cat = data.parsedData.category;
+      if (cat && cat !== 'Other') {
+        proactiveContext = { category: cat, type: data.parsedData.transaction_type || 'expense' };
+      }
+    }
+
+    const reply = data.spokenResponse || data.confirmation_spoken || 'Transaction processed successfully.';
+    appendDialogMessage('agent', reply, data.action_performed);
+
+    if (Array.isArray(data.transactions)) {
+      allTransactions = data.transactions;
+      renderLedger(allTransactions);
+      updateStats(allTransactions);
+    } else {
+      loadTransactions();
+    }
+
+    if (data.ragResult?.summary) {
+      ragContextBox.innerHTML = `<strong>🧠 RAG Financial Summary:</strong><p>${escapeHtml(data.ragResult.summary)}</p>`;
+    } else if (data.action_performed === 'create' && data.auto_committed && data.parsedData) {
+      ragContextBox.innerHTML = `<strong>🧠 Vector Memory Ingested:</strong><p>Embedded: ${escapeHtml(data.parsedData.transaction_type)} of ₹${data.parsedData.amount} for ${escapeHtml(data.parsedData.category)} (${escapeHtml(data.parsedData.date)}).</p>`;
+    }
+
+    const responseLang = data.detected_language || detectedLang || 'en-IN';
+    setAssistantState('speaking', reply);
+    speakAssistantResponse(reply, responseLang, () => {
+      if (isCallActive && !isMuted && !useServerSttFallback) {
+        setAssistantState('listening', 'Listening for your next command...');
+        startListeningTurn();
+      } else {
+        setAssistantState('idle', 'Ready for next voice or text input.');
+      }
+    });
   }
 
   // Append Message to Conversation Feed
@@ -1064,12 +1230,17 @@ document.addEventListener('DOMContentLoaded', () => {
 
     let hasEnded = false;
     let keepAlive = null;
+    let safetyTimer = null;
     const finish = () => {
       if (hasEnded) return;
       hasEnded = true;
       if (keepAlive) clearInterval(keepAlive);
+      if (safetyTimer) clearTimeout(safetyTimer);
       if (onEndCallback) onEndCallback();
     };
+
+    // Safety guard: if browser blocks autoplay speechSynthesis and never fires onend, resume mic anyway
+    safetyTimer = setTimeout(finish, Math.max(4000, Math.min(15000, cleanText.length * 110)));
 
     keepAlive = setInterval(() => {
       if (!window.speechSynthesis.speaking) { clearInterval(keepAlive); return; }
@@ -1209,9 +1380,14 @@ document.addEventListener('DOMContentLoaded', () => {
         body: JSON.stringify({ userId: currentUserId })
       });
       const data = await res.json();
+      if (!res.ok || data.success === false) {
+        throw new Error(data.error || data.message || `Summary request failed (${res.status})`);
+      }
       if (data.summary) {
-        ragContextBox.innerHTML = `<strong>📊 Comprehensive Financial Health Report:</strong><p>${data.summary}</p>`;
+        ragContextBox.innerHTML = `<strong>📊 Comprehensive Financial Health Report:</strong><p>${escapeHtml(data.summary)}</p>`;
         speakAssistantResponse("Here is your full financial summary: " + data.summary.slice(0, 200));
+      } else {
+        ragContextBox.innerHTML = `<span style="color: var(--text-dim);">No summary returned yet. Add a few transactions and try again.</span>`;
       }
     } catch (e) {
       ragContextBox.innerHTML = `<span style="color: #f87171;">Failed to generate summary: ${e.message}</span>`;
@@ -1252,7 +1428,7 @@ document.addEventListener('DOMContentLoaded', () => {
       list.unshift(currentVal);
     }
     modalCategory.innerHTML = list
-      .map(cat => `<option value="${cat}" ${cat.toLowerCase() === (currentVal || '').toLowerCase() ? 'selected' : ''}>${cat}</option>`)
+      .map(cat => `<option value="${escapeHtml(cat)}" ${cat.toLowerCase() === (currentVal || '').toLowerCase() ? 'selected' : ''}>${escapeHtml(cat)}</option>`)
       .join('');
     if (currentVal) {
       modalCategory.value = currentVal;

@@ -25,20 +25,20 @@ async function runTests() {
   const exp1 = await parseUtterance('Spent 500 rupees on groceries today');
   assert(exp1.transaction_type === 'expense', 'Transaction type identified as expense');
   assert(exp1.amount === 500, `Amount extracted correctly as 500 (Got: ${exp1.amount})`);
-  assert(exp1.category === 'Groceries', `Category mapped to Groceries (Got: ${exp1.category})`);
+  assert(exp1.category === 'Essential', `Category mapped to Essential (Got: ${exp1.category})`);
   assert(exp1.missing_fields.length === 0, 'No missing fields for complete utterance');
 
   // Test 2: Income Utterance
   const inc1 = await parseUtterance('Add 25,000 salary credited to bank account');
   assert(inc1.transaction_type === 'income', 'Transaction type identified as income');
   assert(inc1.amount === 25000, `Amount extracted correctly as 25000 (Got: ${inc1.amount})`);
-  assert(inc1.category === 'Salary', `Category mapped to Salary (Got: ${inc1.category})`);
+  assert(inc1.category === 'Active', `Category mapped to Active (Got: ${inc1.category})`);
 
   // Test 3: Investment Utterance
   const inv1 = await parseUtterance('Invested 5000 in Mutual Fund SIP');
   assert(inv1.transaction_type === 'investment', 'Transaction type identified as investment');
   assert(inv1.amount === 5000, `Amount extracted correctly as 5000 (Got: ${inv1.amount})`);
-  assert(inv1.category === 'Mutual Fund SIP', `Category mapped to Mutual Fund SIP (Got: ${inv1.category})`);
+  assert(inv1.category === 'Mutual Fund', `Category mapped to Mutual Fund (Got: ${inv1.category})`);
 
   // Test 4: Conversational Fallback & Missing Fields
   const missing1 = await parseUtterance('Add an expense');
@@ -53,11 +53,7 @@ async function runTests() {
   console.log(`RESULTS: ${passedTests} / ${totalTests} tests passed (${Math.round(passedTests/totalTests*100)}%)`);
   console.log(`==================================================\n`);
 
-  if (passedTests === totalTests) {
-    process.exit(0);
-  } else {
-    process.exit(1);
-  }
+  process.exitCode = passedTests === totalTests ? 0 : 1;
 }
 
 runTests().catch(err => {

@@ -24,12 +24,34 @@ export const initializeFirebase = () => {
   }
 
   try {
-    // 1. Try Service Account JSON file path from ENV or root if valid
+    const targetProjectId = process.env.FIREBASE_PROJECT_ID || 'ligthson-93799';
+
+    // 1. Try Service Account JSON from FIREBASE_SERVICE_ACCOUNT_KEY (raw JSON or base64 encoded)
+    if (process.env.FIREBASE_SERVICE_ACCOUNT_KEY) {
+      try {
+        const raw = process.env.FIREBASE_SERVICE_ACCOUNT_KEY.trim();
+        const decoded = raw.startsWith('{') ? raw : Buffer.from(raw, 'base64').toString('utf8');
+        const serviceAccount = JSON.parse(decoded);
+        if (serviceAccount.private_key && serviceAccount.client_email) {
+          admin.initializeApp({
+            credential: admin.credential.cert(serviceAccount)
+          });
+          db = admin.firestore();
+          isInitialized = true;
+          console.log(`✅ Firebase Admin SDK initialized via FIREBASE_SERVICE_ACCOUNT_KEY (${serviceAccount.project_id})`);
+          return db;
+        }
+      } catch (err) {
+        console.warn('FIREBASE_SERVICE_ACCOUNT_KEY parse warning:', err.message);
+      }
+    }
+
+    // 2. Try Service Account JSON file path from ENV or root if valid
     const keyPath = process.env.FIREBASE_KEY_PATH || path.join(process.cwd(), 'google-services.json');
     if (fs.existsSync(keyPath)) {
       try {
         const serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
-        if (serviceAccount.private_key && serviceAccount.project_id === (process.env.FIREBASE_PROJECT_ID || 'ligthson-93799')) {
+        if (serviceAccount.private_key && serviceAccount.project_id === targetProjectId) {
           admin.initializeApp({
             credential: admin.credential.cert(serviceAccount)
           });
@@ -43,8 +65,8 @@ export const initializeFirebase = () => {
       }
     }
 
-    // 2. Direct Application Firebase Config (matching mobile app ligthson-93799)
-    const projectId = process.env.FIREBASE_PROJECT_ID || 'ligthson-93799';
+    // 3. Direct Application Firebase Config (matching mobile app ligthson-93799)
+    const projectId = targetProjectId;
     const apiKey = process.env.FIREBASE_API_KEY || 'AIzaSyDDP2HdqDJ1jpay63UOY3E8dtrb3EUFxG4';
 
     if (projectId && apiKey) {

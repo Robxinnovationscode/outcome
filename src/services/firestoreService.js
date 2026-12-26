@@ -236,6 +236,9 @@ export async function executeFirestoreCRUD(operation, data, userId = 'default_us
     : (!Number.isFinite(amount) || amount <= 0 || !transactionType))) {
     return { success: false, error: 'Create requires a goal name or a positive amount and transaction type.' };
   }
+  if (operation === 'update' && amount !== undefined && (!Number.isFinite(amount) || amount <= 0)) {
+    return { success: false, error: 'Update amount must be a positive finite number.' };
+  }
 
   const subtype = normalizeSubType(transactionType, data.category, data.notes);
   const rawPayload = isGoal
@@ -377,7 +380,8 @@ export async function executeFirestoreCRUD(operation, data, userId = 'default_us
         if (data[field] !== undefined) changes[field] = data[field];
       }
       if (isGoal && !changes.name) {
-        changes.name = data.goalName || data.goal_name || data.customName;
+        const goalNameFallback = data.goalName || data.goal_name || data.customName;
+        if (goalNameFallback) changes.name = goalNameFallback;
       }
       if (isGoal && changes.name) changes.goalName = changes.name;
       Object.assign(existing, changes, { updatedAt: now.toISOString() });
@@ -418,16 +422,17 @@ export async function executeFirestoreCRUD(operation, data, userId = 'default_us
         }
       }
 
-      const docRef = await db.collection(path).add({
+      const createDoc = {
         ...payload,
-        requestId: data.requestId || undefined,
-        transaction_type: transactionType || (isGoal ? 'goal' : undefined),
         createdAt: now,
         updatedAt: now
-      });
+      };
+      if (data.requestId) createDoc.requestId = data.requestId;
+      if (transactionType || isGoal) createDoc.transaction_type = transactionType || 'goal';
+      const docRef = await db.collection(path).add(createDoc);
       let mainTxId = null;
       if (isInvestment) {
-        const ledgerRef = await db.collection(`users/${userId}/transactions`).add({
+        const ledgerDoc = {
           name: payload.name || payload.notes || payload.investmentType,
           amount: payload.amount,
           type: 'Investment',
@@ -438,10 +443,11 @@ export async function executeFirestoreCRUD(operation, data, userId = 'default_us
           source: 'voice_agent',
           confidence: payload.confidence,
           investmentDocId: docRef.id,
-          requestId: data.requestId || undefined,
           createdAt: now,
           updatedAt: now
-        });
+        };
+        if (data.requestId) ledgerDoc.requestId = data.requestId;
+        const ledgerRef = await db.collection(`users/${userId}/transactions`).add(ledgerDoc);
         mainTxId = ledgerRef.id;
         await db.collection(path).doc(docRef.id).update({ ledgerTransactionId: mainTxId });
       } else if (!isGoal) {
@@ -631,12 +637,21 @@ export async function fetchAllTransactions(userId = 'default_user') {
       });
     });
 
-    allRecords.sort((a, b) => new Date(b.createdAt || b.date) - new Date(a.createdAt || a.date));
+    allRecords.sort((a, b) => toTimestampMs(b.createdAt || b.date) - toTimestampMs(a.createdAt || a.date));
     return allRecords;
   } catch (e) {
     console.error(`Live Firestore read failed for user ${userId}:`, e);
     throw e;
   }
+}
+
+function toTimestampMs(val) {
+  if (!val) return 0;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val?.toDate === 'function') return val.toDate().getTime();
+  if (typeof val?._seconds === 'number') return val._seconds * 1000;
+  const ms = new Date(val).getTime();
+  return Number.isFinite(ms) ? ms : 0;
 }
 
 export function getCollectionName(type) {

@@ -51,6 +51,17 @@ export async function parseUtterance(transcript, options = {}) {
   return ruleResult;
 }
 
+function matchesKeyword(text, keyword) {
+  if (!keyword) return false;
+  const kw = keyword.toLowerCase();
+  // Use word-boundary matching for ASCII keywords so e.g. "rd" never matches "record" or "tax" matches "taxi"
+  if (/^[a-z0-9\s/-]+$/.test(kw)) {
+    const escaped = kw.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`\\b${escaped}\\b`, 'i').test(text);
+  }
+  return text.includes(kw);
+}
+
 /**
  * Only bypass LLM when rule-based parsing found a complete, high-confidence, unambiguous record.
  */
@@ -69,7 +80,7 @@ function canUseRuleFastPath(text, ruleResult) {
   const catMap = CATEGORY_SYNONYMS[ruleResult.transaction_type] || {};
   let matchedCategories = 0;
   for (const synonyms of Object.values(catMap)) {
-    if (synonyms.some((syn) => lower.includes(syn))) {
+    if (synonyms.some((syn) => matchesKeyword(lower, syn))) {
       matchedCategories += 1;
       if (matchedCategories > 1) return false;
     }
@@ -125,14 +136,14 @@ function parseUtteranceRuleBased(text, taxonomy, context = {}) {
     let expenseScore = 0;
     let investmentScore = 0;
 
-    expenseKeywords.forEach(k => { if (lowerText.includes(k)) expenseScore += 2; });
-    incomeKeywords.forEach(k => { if (lowerText.includes(k)) incomeScore += 2; });
-    investmentKeywords.forEach(k => { if (lowerText.includes(k)) investmentScore += 2; });
+    expenseKeywords.forEach(k => { if (matchesKeyword(lowerText, k)) expenseScore += 2; });
+    incomeKeywords.forEach(k => { if (matchesKeyword(lowerText, k)) incomeScore += 2; });
+    investmentKeywords.forEach(k => { if (matchesKeyword(lowerText, k)) investmentScore += 2; });
 
     // Check category synonyms for type hints
     for (const [type, catMap] of Object.entries(CATEGORY_SYNONYMS)) {
       for (const [catName, synonyms] of Object.entries(catMap)) {
-        if (synonyms.some(s => lowerText.includes(s))) {
+        if (synonyms.some(s => matchesKeyword(lowerText, s))) {
           if (type === 'expense') expenseScore += 1;
           if (type === 'income') incomeScore += 1;
           if (type === 'investment') investmentScore += 1;
@@ -213,7 +224,10 @@ function parseUtteranceRuleBased(text, taxonomy, context = {}) {
 /**
  * Extract numerical amount from Indian phrases (English, Hindi, Hinglish, Tamil, Tanglish)
  */
-function extractAmount(text) {
+function extractAmount(rawText) {
+  // Strip ISO date strings so YYYY-MM-DD digits are never misread as currency amounts
+  const text = String(rawText || '').replace(/\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b/g, ' ');
+
   // 1. Direct Currency Match: ₹500, Rs. 500, 500 rupees, 500 rooba, 500 roobai, 500 inr, 500 rupay
   const currencyMatch = text.match(/(?:(?:rs\.?|inr|₹|rupees?|rooba|roobai|rupaye?|kaasu|panam)\s*)?(\d+(?:,\d+)*(?:\.\d+)?)\s*(?:rs\.?|inr|rupees?|rooba|roobai|rupaye?|bucks)?/i);
 
@@ -269,7 +283,7 @@ function extractCategory(text, type, taxonomy) {
 
   // Check exact category name match first
   for (const cat of availableCategories) {
-    if (text.includes(cat.toLowerCase())) {
+    if (matchesKeyword(text, cat.toLowerCase())) {
       return cat;
     }
   }
@@ -277,7 +291,7 @@ function extractCategory(text, type, taxonomy) {
   // Check synonym match for this transaction type
   for (const [catName, synonyms] of Object.entries(typeSynonyms)) {
     if (availableCategories.includes(catName)) {
-      if (synonyms.some(syn => text.includes(syn))) {
+      if (synonyms.some(syn => matchesKeyword(text, syn))) {
         return catName;
       }
     }
@@ -286,7 +300,7 @@ function extractCategory(text, type, taxonomy) {
   // Global search across all categories if type was ambiguous
   for (const [t, catMap] of Object.entries(CATEGORY_SYNONYMS)) {
     for (const [catName, synonyms] of Object.entries(catMap)) {
-      if (synonyms.some(syn => text.includes(syn))) {
+      if (synonyms.some(syn => matchesKeyword(text, syn))) {
         return catName;
       }
     }
@@ -362,26 +376,31 @@ User Utterance: "${text}"`;
 
   // 2. OpenAI GPT-4o-mini
   if (process.env.OPENAI_API_KEY) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 12000);
     try {
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
-          'Authorization': `Bearer ${process.env.OPENAI_API_KEY}`
+          'Authorization': `Bearer ${process.env.OPENAI_API_KEY.trim()}`
         },
         body: JSON.stringify({
           model: 'gpt-4o-mini',
           messages: [{ role: 'system', content: prompt }],
           response_format: { type: 'json_object' }
-        })
+        }),
+        signal: controller.signal
       });
       if (res.ok) {
         const data = await res.json();
-        const raw = data.choices[0].message.content;
+        const raw = data?.choices?.[0]?.message?.content;
         return extractJsonFromText(raw);
       }
     } catch (oErr) {
       console.warn('⚠️ OpenAI NLU parse failed:', oErr.message);
+    } finally {
+      clearTimeout(timer);
     }
   }
 

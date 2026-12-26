@@ -36,6 +36,8 @@ export async function callLLM(prompt, maxTokens = 512) {
 
   // 2. OpenAI fallback
   if (process.env.OPENAI_API_KEY) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const res = await fetch('https://api.openai.com/v1/chat/completions', {
         method: 'POST',
@@ -47,14 +49,18 @@ export async function callLLM(prompt, maxTokens = 512) {
           model: 'gpt-4o-mini',
           messages: [{ role: 'system', content: prompt }],
           max_tokens: maxTokens
-        })
+        }),
+        signal: controller.signal
       });
       if (res.ok) {
         const d = await res.json();
-        return d.choices?.[0]?.message?.content?.trim() || '';
+        const content = d?.choices?.[0]?.message?.content?.trim();
+        if (content) return content;
       }
     } catch (e) {
       console.warn('⚠️ OpenAI LLM call failed:', e.message);
+    } finally {
+      clearTimeout(timer);
     }
   }
 
